@@ -54,6 +54,8 @@ def main() -> int:
                     problems.append(f"{rel}:{number}: looks like a real key")
             if PRIVATE.search(line):
                 problems.append(f"{rel}:{number}: private lab address")
+            if rel.endswith(".md") and "@@" in line:
+                problems.append(f"{rel}:{number}: an unfilled placeholder (@@)")
             lower = line.lower()
             for name in NAMES:
                 if re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", lower):

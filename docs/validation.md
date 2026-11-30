@@ -11,12 +11,12 @@ service whose Event IDs are then found in the Radware portal. This page records 
 |---|---|---|
 | Module unit tests | 65 tests on 12 LiteLLM versions: 1.74.9, 1.79.0, 1.80.9, 1.83.9, 1.90.1, 1.98.0, 1.104.0, 1.106.6, 1.108.21, 1.109.5, 1.110.4, 1.111.1, and on Python 3.13 | All pass (4 tests of LiteLLM's newer guardrail interface skip below 1.83) |
 | Gateway version matrix | The module behind LiteLLM on the same 12 versions: blocks on chat, streamed chat, Responses (plain and streamed), Anthropic and Google formats; tool checks; WebSocket mode closed | As documented in the customer guide, on every version |
-| Installer, real terminal | Hidden key input, wrong keys, the fail-mode question (Enter, a wrong answer, 2), decline, stored key, rotation prompt, script on stdin, gateway menu | @@PTY@@ |
+| Installer, real terminal | Hidden key input, wrong keys, the fail-mode question (Enter, a wrong answer, 2), decline, stored key, rotation prompt, script on stdin, gateway menu | 22 pass, 0 fail (on the final build) |
 | Installer, 14 deployment shapes | Compose (folder and file), `docker run` (file, environment), baked image, non-root, workers, a busy gateway, no config, host network, master key in the config, LiteLLM's own database image, read-only file system, Podman. Each: install, protection from outside on every API format, re-run, status, test, rotate-key under traffic, support file, uninstall, purge | 478 pass, 0 fail |
-| Installer, failure cases | 66 cases: bad and refused keys, Radware errors and outages, interrupted and killed runs (Ctrl+C, a hang-up, kill -9), drift between Compose files and the running container, proxies and TLS inspection, SELinux, persist-in round trips, several gateways, a renamed image, Windows line endings, systemd-started Compose | @@FAILURES@@ |
-| Installer, hosts | A systemd service and a process started by hand | @@HOST@@ |
+| Installer, failure cases | 66 cases: bad and refused keys, Radware errors and outages, interrupted and killed runs (Ctrl+C, a hang-up, kill -9), drift between Compose files and the running container, proxies and TLS inspection, SELinux, persist-in round trips, several gateways, a renamed image, Windows line endings, systemd-started Compose | 394 pass, 0 fail (on the final build) |
+| Installer, hosts | A systemd service and a process started by hand | 25 pass, 0 fail (on the final build) |
 | Installer, Kubernetes | kind with plain manifests and LiteLLM's official Helm chart, rolling updates, replicas, rotation | 71 pass, 0 fail |
-| Pre-check | Every deployment shape: read-only, no model call, a report with no secret, prompt or user name | @@PRECHECK@@ |
+| Pre-check | Every deployment shape: read-only, no model call, a report with no secret, prompt or user name | All shapes pass (270 checks); one shape repeated on the final build after a lab container vanished mid-run: 19 pass, 0 fail |
 | Clean machines | The customer guide, sections 2 to 6, as the normal sudo user: Ubuntu 24.04.5 (Docker 29.1, Compose 2.40) and Red Hat Enterprise Linux 9.6 with SELinux enforcing (Docker CE 29.10, Compose 5.8), LiteLLM 1.111.1 from its official image (non-root) | Every guide step passes on both; 0 SELinux denials; final build 21 of 21 |
 | Live checks with Radware | Through the protected gateway with the OpenAI client library: benign prompt answered; prompt injection blocked (plain, streamed, as the third turn of a conversation); HAP blocked; credit card blocked; a benign tool call allowed; an agent run hijacked by an injected ticket stopped by Behavioral Protection before its exfiltration call | All pass on both machines |
 | Behavioral, run by run | The hijacked agent run, one model answer at a time through the gateway, with and without a session header | With a session 7 of 7 stopped; without one 3 of 3 stopped (0 of 2 before run grouping) |
@@ -24,7 +24,7 @@ service whose Event IDs are then found in the Radware portal. This page records 
 | Fail modes | A Radware that never answers: close stops the request after the 20-second timeout, open answers after it with a warning line in the gateway log; `--fail-mode` switches it | Pass (20 s and 21 s measured) |
 | Hand-made install | Customer guide section 9, step by step: download and checksums, mounts, guardrail block, key before deploy (handed to the gateway's non-root user), `--check`, a test prompt blocked, rotation A to B to A, a refused key, endpoint show and a refused endpoint, fail close and open, undo | 22 pass, 0 fail |
 | CI install cycle | `tests/e2e/install-cycle.sh` on a clean machine, as CI runs it | 20 pass, 0 fail |
-| Portal | Every Event ID from the live checks found in Security Events, with the agent, user name, module and action | 55 of 55 found |
+| Portal | Event IDs from the live checks looked up in Security Events, with the agent, user name, module and action | 61 found |
 
 ## Environments
 
