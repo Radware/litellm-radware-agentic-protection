@@ -1,0 +1,52 @@
+# Changelog
+
+## [0.5.0] - 2026-11-30
+
+First public release. One version number for the module, the installer and the pre-check.
+
+### Added
+- The installer asks, during a first install, what happens when Radware cannot answer: stop the request
+  (recommended) or let it through with a warning in the gateway log. `--fail-mode` still sets it without a question,
+  and a re-run keeps the choice in force.
+- Support for LiteLLM up to 1.111 (module unit tests and the gateway version matrix from 1.74.9 to 1.111.1).
+- `manual/`: the hand-made kit for teams that manage the gateway configuration themselves: `settings.json` and
+  `set-key.sh`, which finds the gateway that mounts its folder, checks a new key with Radware from inside the gateway
+  before using it, and switches the Radware endpoint with `--endpoint` (no restart).
+- Public documentation: customer guide, troubleshooting, fail mode, design, validation summary; CI.
+
+### Changed
+- **A timeout is no longer retried.** A Radware that does not answer now costs one `radware_timeout` (20 seconds by
+  default) per check, not one per attempt. Quick failures (a refused connection, HTTP 429 or 5xx) are still retried.
+- The default and only built-in Radware endpoint is `https://api-agentic-eu.radwarecloud.com`. `--endpoint URL` sets
+  another one.
+- A tool check's conversation context no longer repeats the prompt it already carries (from 0.4.5).
+- Every 10 minutes the gateway log gets one summary line per check stage: counts, sizes, waits and failures, numbers
+  only (from 0.4.5, `stats_minutes`).
+
+## [0.4.x] - 2026-11-05 to 2026-11-18
+
+Releases for customer proofs of concept, not published.
+
+- Read-only pre-check (`radware-precheck.sh`) that writes a report before the installation day.
+- `--persist-in FILE` for deployments that run Docker Compose with their own list of files.
+- `api_base_file`: the Radware endpoint in a one-line file, read again when it changes.
+- Rollback on Ctrl+C and a dropped SSH session, detection of a run that was killed, symbolic links resolved before
+  backups, support file with both files and their differences.
+- Every prompt check gets its own Radware conversation (`prompt_conversation_scope: call`), so a blocked prompt sent
+  again is evaluated again.
+
+## [0.3.0] - 2026-11-03
+
+- Every API format on every LiteLLM version: OpenAI chat and Responses, Anthropic `/v1/messages`, Google
+  `generateContent` and `streamGenerateContent`, pass-through routes (prompts).
+- A block that every real client library can read; a plain HTTP 400 where LiteLLM cannot render one.
+- A caller cannot switch the protection off per request.
+
+## [0.2.0] - 2026-11-01
+
+- One-command installer: finds the gateway (Docker Compose, `docker run`, Podman, Kubernetes, systemd, a process),
+  checks everything, tries the change on a temporary copy, installs, proves it, and rolls back on any failure.
+
+## [0.1.0] - 2026-10-28
+
+- The LiteLLM guardrail module: prompts before the model, tool calls before the caller runs them.

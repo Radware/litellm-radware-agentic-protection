@@ -1,0 +1,33 @@
+name: Release
+
+# Push a tag vX.Y.Z that matches __version__ in litellm/radware_agentic_guardrail.py and a CHANGELOG section.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the repository
+        run: python3 scripts/check-repo.py
+      - name: Build the release files
+        run: python3 scripts/build-release.py "${GITHUB_REF_NAME#v}"
+      - name: Attest where the files were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Release notes from the CHANGELOG
+        run: |
+          awk -v head="## [${GITHUB_REF_NAME#v}]" 'index($0, head) == 1 { keep = 1; next } /^## \[/ { keep = 0 } keep' CHANGELOG.md > notes.md
+          test -s notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* docs/*.pdf --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

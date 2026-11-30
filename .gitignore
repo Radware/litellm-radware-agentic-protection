@@ -1,0 +1,9 @@
+*.key
+*.env
+secrets/
+logs/
+dist/
+__pycache__/
+*.pyc
+~$*
+.venv/

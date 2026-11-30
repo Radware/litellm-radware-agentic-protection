@@ -1,0 +1,30 @@
+# Radware Agentic AI Protection on the LiteLLM gateway: add this block to your existing
+# LiteLLM config.yaml. Nothing else in the file changes. Put radware_agentic_guardrail.py in the
+# same folder as this config file, so LiteLLM can load it.
+guardrails:
+  - guardrail_name: radware-agentic
+    litellm_params:
+      guardrail: radware_agentic_guardrail.RadwareAgenticGuardrail
+      mode: [pre_call, post_call]   # prompts before the model; tool calls before the caller runs them
+      default_on: true              # every request, every model, every key
+
+# The settings live in /etc/radware-agentic/settings.json inside the gateway (see manual/settings.json),
+# because older LiteLLM versions do not pass custom parameters from this file to the guardrail.
+# Every setting, with its default:
+#   api_key_file: /etc/radware-agentic/agentic.key   # the Radware key, read on every request: replace the
+#                                                    # file to rotate the key, no restart. Mount the folder,
+#                                                    # not the file itself.
+#   api_base: https://api-agentic-eu.radwarecloud.com
+#   api_base_file: /etc/radware-agentic/endpoint     # optional: one line, the endpoint to use; read again
+#                                                    # when it changes, so a switch needs no restart. Wins over
+#                                                    # api_base. Written by set-key.sh --endpoint.
+#   fail_mode: close           # close = stop the request when Radware cannot answer; open = allow it, with a
+#                              # warning line in the gateway log
+#   radware_timeout: 20        # seconds to wait for Radware's verdict
+#   on_block: message          # message = a normal reply with the block notice and Event ID; error = HTTP 400
+#   user_fields: [...]         # where the portal's User Name comes from, first match wins (see the guide)
+#   session_headers: [...]     # request headers that group a conversation in the portal
+#   context_chars: 30000       # how much of the conversation goes with each tool check
+#   proxy_url: ""              # a proxy for the calls to Radware only
+#   ca_file: ""                # a CA certificate for the calls to Radware only
+#   diagnostics_file: ""       # one JSON line per decision, no keys and no prompt text

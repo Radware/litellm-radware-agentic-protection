@@ -1,0 +1,1 @@
+{"api_key_file": "/etc/radware-agentic/agentic.key", "api_base_file": "/etc/radware-agentic/endpoint", "api_base": "https://api-agentic-eu.radwarecloud.com", "fail_mode": "close", "radware_timeout": 20}

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository hygiene (no keys, internal names, long dashes or CRLF)
+        run: python3 scripts/check-repo.py
+      - name: Shell scripts
+        run: shellcheck -S error manual/set-key.sh tests/e2e/install-cycle.sh
+      - name: Build the release files
+        run: python3 scripts/build-release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  unit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        litellm: ["1.74.9", "1.83.9", "1.98.0", "1.104.0", "1.110.4", "1.111.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install LiteLLM ${{ matrix.litellm }}
+        run: python -m pip install --quiet "litellm[proxy]==${{ matrix.litellm }}" pyyaml
+      - name: Unit tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  install-cycle:
+    # The installer on a real Docker Compose LiteLLM gateway, with a mock model and a mock Radware: install, status,
+    # test, blocks from outside, rotate-key, support file, uninstall.
+    runs-on: ubuntu-24.04
+    needs: hygiene-and-build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the release files
+        run: python3 scripts/build-release.py
+      - name: Install cycle
+        env:
+          LITELLM_IMAGE: ghcr.io/berriai/litellm:main-stable
+        run: bash tests/e2e/install-cycle.sh

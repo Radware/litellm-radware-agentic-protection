@@ -1,0 +1,2712 @@
+#!/usr/bin/env bash
+# Radware Agentic AI Protection for the LiteLLM gateway - one-command installer.
+#
+#   sudo bash install.sh               Find the gateway, check everything, ask for the Radware key,
+#                                      try the change on a temporary copy, install, and prove it works.
+#   sudo bash install.sh check         Check everything and write a report. Changes nothing, needs no key.
+#   sudo bash install.sh status        Is the protection in force? Which users does the portal see?
+#   sudo bash install.sh test          Send a test prompt through the gateway; it must be blocked.
+#   sudo bash install.sh rotate-key    Replace the Radware key. No restart.
+#   sudo bash install.sh uninstall     Put everything back as it was. --purge also removes logs.
+#   sudo bash install.sh support       Write a support file to send to Radware.
+#
+# Options (all optional, everything is detected when possible):
+#   --gateway NAME        Which gateway, when several are found (container or Deployment name)
+#   --namespace NS        Kubernetes namespace of the gateway
+#   --key-file FILE       Read the Radware key from a file instead of asking (or RADWARE_API_KEY)
+#   --gateway-key-file F  A LiteLLM key for the checks, if the master key cannot be found
+#   --endpoint URL        Radware endpoint (default: https://api-agentic-eu.radwarecloud.com)
+#   --proxy URL           Proxy for Radware calls only, when the gateway needs one to go out
+#   --ca-file FILE        CA certificate for Radware calls, when a proxy inspects TLS
+#   --fail-mode MODE      close: stop requests when Radware cannot answer. open: allow them, with a warning in
+#                         the gateway log. Asked during the install when not given (close is the default).
+#   --on-block MODE       message (default): a normal reply with the notice. error: an HTTP 400.
+#   --no-model-calls      Do not send test prompts that reach your model (costs no tokens)
+#   --allow-no-block      Install even if Radware's policy does not block the test prompt
+#   --dry-run             Do everything up to and including the temporary copy, then stop
+#   --yes                 Do not ask for confirmation
+#   --home DIR            Where to keep files (default /opt/radware-litellm)
+#   --persist-in FILE     Docker Compose: keep the change in FILE, a Compose file your own deploys load and keep (for
+#                         example config/docker-compose.local.yml), and add the module to the config file on this machine
+# Windows line endings, added on the way by a mail system or an editor, break every line below. The # at the end keeps this line working then.
+if head -n 1 "$0" 2>/dev/null | grep -q "$(printf '\r')"; then echo "This file was changed on the way: it has Windows line endings. To restore it, run:  sed -i 's/\r\$//' $0" >&2; exit 65; fi #
+# Started with sh, which cannot run the rest.
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi #
+# On RHEL and its relatives sh is bash in POSIX mode, which refuses some of what follows.
+case ":${SHELLOPTS:-}:" in *:posix:*) set +o posix ;; esac #
+set -Eeuo pipefail
+# sudo on RHEL keeps only the system folders, and k3s, kubectl, Compose v1 and podman-compose usually live in /usr/local/bin.
+# They go last, so nothing there takes the place of a system tool.
+for path_dir in /usr/local/sbin /usr/local/bin /snap/bin; do
+  case ":$PATH:" in *":$path_dir:"*) ;; *) if [ -d "$path_dir" ]; then PATH="$PATH:$path_dir"; fi ;; esac
+done; export PATH
+
+INSTALLER_VERSION="@@VERSION@@"
+MODULE_SHA256="@@MODULE_SHA@@"
+HELPER_B64="@@HELPER_B64@@"
+MODULE_B64="@@MODULE_B64@@"
+
+NEW_ENDPOINT="https://api-agentic-eu.radwarecloud.com"
+MODULE_NAME="radware_agentic_guardrail.py"
+WRAPPER_NAME="radware-litellm.yaml"
+SETTINGS_NAME="radware-agentic-settings.json"
+KEY_DIR_IN_TARGET="/etc/radware-agentic"
+DIAGNOSTICS_IN_TARGET="/tmp/radware-litellm-decisions.jsonl"
+BOOT='import base64,sys;exec(compile(base64.b64decode(sys.stdin.buffer.readline()),"radware_helper","exec"))'
+
+COMMAND="install"; GATEWAY_ARG=""; NAMESPACE_ARG=""; KEY_FILE=""; GATEWAY_KEY_FILE=""; ENDPOINT_ARG=""; PROXY_URL=""; CA_FILE_ARG=""
+FAIL_MODE="close"; FAIL_MODE_SET="no"; ON_BLOCK="message"; MODEL_CALLS="yes"; ALLOW_NO_BLOCK="no"; DRY_RUN="no"; ASSUME_YES="no"; PURGE="no"; HOME_WAS_OURS="no"
+HOME_DIR="/opt/radware-litellm"; START_TIMEOUT=240; SELF="${BASH_SOURCE[0]:-$0}"
+
+RUN_ID="$(date +%Y%m%d-%H%M%S)"
+LOG_DIR=""; LOG=""; CURRENT_STEP="starting"; STEP_N=0; TOTAL_STEPS=7
+declare -A R=()
+declare -a SECRETS=() WARNINGS=() ROLLBACK=() NOTES=()
+CHANGED="no"; ROLLBACK_RESULT="nothing was changed"
+RADWARE_KEY=""; GATEWAY_KEY=""; ENDPOINT=""; RADWARE_AGENT=""; KEY_CHECK_EVENT=""; KEY_POLICY_BLOCKS="yes"
+GW_RUNTIME=""; GW_KIND=""; GW_NAME=""; GW_ID=""; GW_PY=""; GW_PID=""; CTR=""; TARGET_ID=""
+GW_IMAGE=""; GW_VERSION=""; GW_PORT="4000"; GW_WORKERS="1"; GW_REPLICAS="1"; CONFIG_PATH=""; CONFIG_WHERE="none"; CONFIG_SOURCE="none"
+CFG_DIR=""; CFG_DIR_HOST=""; WRAPPER_PATH=""; TARGET_UID="0"; TMP_WRITABLE="yes"
+COMPOSE_PROJECT=""; COMPOSE_SERVICE=""; COMPOSE_WORKDIR=""; COMPOSE_FILES=""; COMPOSE_ENVFILE=""; SYSTEMD_UNIT=""; STARTED_BY=""; STARTED_BY_FILE=""
+K8S_NS=""; K8S_RESOURCE=""; K8S_CONTAINER=""; K8S_HELM=""; KUBECTL=()
+BASELINE_MODEL=""; BASELINE_BENIGN="unknown"; DROP_IN="no"; CA_IN_TARGET=""; PROMPT_SCOPE="call"; TEST_EVENT_IDS=""
+PERSIST_KIND=""; PERSIST_PATH=""; BACKUP_DIR=""; ORIGINAL_RESTART=""; ORIGINAL_INSPECT=""; DIAG_PATH="$DIAGNOSTICS_IN_TARGET"
+ALREADY_INSTALLED="no"; FILES_LOST="no"; APPLIED="no"; KEY_REUSED="no"; NET_RESULT=""; KEY_RESULT=""; KEY_STATUS=""; LOCK_HELD=""
+STATE_STATUS=""; INTERRUPTED_RUN="no"; COMPOSE_DRIFT=""; HAD_STATE="no"
+PERSIST_IN_ARG=""; PERSIST_IN_FILE=""; CONFIG_HOST=""; OWN_LINES_MISSING="no"; FORCE_RECREATE="no"; CONFIG_HAS_OWN_GUARDRAIL="no"
+OWN_MARK="radware-litellm-installer"
+declare -a COMPOSE=() COMPOSE_ARGS=() DECODED_ARGS=() SETSID=()
+
+if [ -t 1 ]; then c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_bad=$'\033[31m'; c_dim=$'\033[2m'; c_bold=$'\033[1m'; c_0=$'\033[0m'
+else c_ok=""; c_warn=""; c_bad=""; c_dim=""; c_bold=""; c_0=""; fi
+
+# ------------------------------------------------------------------------------------- output and logging
+
+say(){ printf '%s\n' "$*"; log "OUT $*"; }
+step(){ STEP_N=$((STEP_N + 1)); CURRENT_STEP="$*"; printf '\n%s[%s/%s]%s %s%s%s\n' "$c_dim" "$STEP_N" "$TOTAL_STEPS" "$c_0" "$c_bold" "$*" "$c_0"; log "STEP $STEP_N/$TOTAL_STEPS $*"; }
+ok(){ printf '  %sOK%s    %s\n' "$c_ok" "$c_0" "$*"; log "OK $*"; }
+info(){ printf '        %s\n' "$*"; log "INFO $*"; }
+warn(){ printf '  %sWARN%s  %s\n' "$c_warn" "$c_0" "$*"; log "WARN $*"; WARNINGS+=("$*"); }
+
+log(){ [ -n "$LOG" ] || return 0; printf '%s %s\n' "$(date +%H:%M:%S)" "$(redact_text "$*")" >> "$LOG" 2>/dev/null || true; }
+log_block(){ [ -n "$LOG" ] || return 0; [ -n "${1:-}" ] || return 0; redact_text "$1" | sed 's/^/    | /' >> "$LOG" 2>/dev/null || true; }
+
+sed_escape(){ printf '%s' "$1" | sed -e 's/[][\/.^$*&]/\\&/g'; }
+
+# The values reach sed and grep through a descriptor: on a command line any local user could read them in ps.
+redact_script(){
+  local secret
+  printf 's/^$//\n'
+  for secret in "${SECRETS[@]:-}"; do
+    if [ -n "$secret" ]; then printf 's/%s/<redacted>/g\n' "$(sed_escape "$secret")"; fi
+  done
+}
+
+# True if a known secret is in this folder, or if that could not be checked.
+a_secret_is_in(){
+  [ ${#SECRETS[@]} -gt 0 ] || return 1
+  grep -rqF -f <(printf '%s\n' "${SECRETS[@]}" | grep -v '^$') "$1" 2>/dev/null
+  [ $? -ne 1 ]
+}
+
+# Anything leaving this script goes through here. Known secrets by value, the rest by shape.
+redact_stream(){
+  sed -f <(redact_script) | sed -E \
+    -e 's/sk-[A-Za-z0-9_-]{8,}/<redacted>/g' \
+    -e 's/(Bearer|bearer) +[A-Za-z0-9._~+\/=-]+/\1 <redacted>/g' \
+    -e 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^ "]*@#\1<redacted>@#g' \
+    -e 's#(^|[ "=,])[^ "/@:=]+:[^ "/@]+@[A-Za-z0-9.-]+:[0-9]+#\1<redacted>#g' \
+    -e 's/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(\.[A-Za-z0-9_-]+)?/<redacted-jwt>/g' \
+    -e 's/AIza[A-Za-z0-9_-]{20,}/<redacted>/g' \
+    -e 's/AKIA[A-Z0-9]{12,}/<redacted>/g' \
+    -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----.*-----END [A-Z ]*PRIVATE KEY-----/<redacted-private-key>/' \
+    -E -e 's/^([[:space:]]*"?[A-Za-z0-9_.-]*([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww]?[Oo]?[Rr]?[Dd]?|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll][Ss]?)[A-Za-z0-9_.-]*"?[[:space:]]*[:=][[:space:]]*).+/\1<redacted>/' \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\<redacted-private-key>'
+}
+redact_text(){ printf '%s\n' "$*" | redact_stream; }
+
+# docker inspect output: every env value is hidden except the few that explain a failure.
+redact_inspect(){
+  sed -E \
+    -e '/"(PATH|PORT|CONFIG_FILE_PATH|NUM_WORKERS|HOME|PYTHONPATH|VIRTUAL_ENV|LANG|NO_PROXY|no_proxy|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|LITELLM_LOG|LITELLM_MODE)=/!s/^([[:space:]]*"[A-Za-z_][A-Za-z0-9_]*=)[^"]*(",?)$/\1<redacted>\2/' \
+    | redact_stream
+}
+
+# Runs a command, records it and its output in the log, and leaves the output in RUN_OUT.
+RUN_OUT=""
+# docker run arguments: the values of --env stay out of the log.
+masked_args(){
+  local out="" hide="no" item
+  for item in "$@"; do
+    if [ "$hide" = "yes" ]; then out+=" ${item%%=*}=<hidden>"; hide="no"; continue; fi
+    out+=" $item"
+    if [ "$item" = "--env" ]; then hide="yes"; fi
+  done
+  printf '%s' "${out# }"
+}
+
+# Ctrl+C and a dropped SSH connection signal the whole foreground group. A docker, compose or kubectl command killed
+# half way can leave the gateway stopped or renamed, so each one runs in a session of its own and always finishes;
+# the installer's own handler then restores the gateway.
+run_masked(){
+  local rc=0
+  log "\$ $(masked_args "$@")"
+  RUN_OUT="$(trap '' INT HUP TERM; ${SETSID[@]+"${SETSID[@]}"} "$@" 2>&1 </dev/null)" || rc=$?
+  log_block "$RUN_OUT"
+  log "exit=$rc"
+  return $rc
+}
+
+run(){
+  local rc=0 started=$SECONDS
+  log "\$ $*"
+  RUN_OUT="$(trap '' INT HUP TERM; ${SETSID[@]+"${SETSID[@]}"} "$@" 2>&1 </dev/null)" || rc=$?
+  log_block "$RUN_OUT"
+  log "exit=$rc after $((SECONDS - started))s"
+  return $rc
+}
+
+# For a command that only waits, such as a rollout status: Ctrl+C may stop it.
+run_wait(){
+  local rc=0 started=$SECONDS
+  log "\$ $*"
+  RUN_OUT="$("$@" 2>&1 </dev/null)" || rc=$?
+  log_block "$RUN_OUT"
+  log "exit=$rc after $((SECONDS - started))s"
+  return $rc
+}
+
+# Why a command failed, for the message: its error lines when it has some, otherwise its last lines. A usage text
+# (podman-compose prints one) holds the error at the end, under lines that say nothing.
+run_why(){
+  local lines
+  lines="$(printf '%s
+' "$RUN_OUT" | grep -iE 'error|denied|refused|invalid|not found|failed|cannot|no such' | tail -3)"
+  if [ -n "$lines" ]; then printf '%s' "$lines"; else printf '%s' "$RUN_OUT" | tail -3; fi
+}
+
+init_logs(){
+  LOG_DIR="$HOME_DIR/logs/$RUN_ID-$COMMAND"
+  if ! mkdir -p "$LOG_DIR" 2>/dev/null; then LOG_DIR="$(mktemp -d /tmp/radware-litellm-XXXXXX)"; fi
+  chmod 700 "$LOG_DIR" 2>/dev/null || true
+  LOG="$LOG_DIR/wizard.log"; : > "$LOG"
+  log "installer $INSTALLER_VERSION command=$COMMAND args-redacted"
+}
+
+# ------------------------------------------------------------------------------------- failure handling
+
+# One way out for every failure: restore, write the support file, explain.
+#   fail CODE "what happened" "why" "what to do"
+fail(){
+  local code="$1" what="$2" why="${3:-}" todo="${4:-}" exit_code=1 bundle=""
+  # A gateway in a restart loop can look fine for a moment and die during any early check. Say that, not which check.
+  case "$code" in E21*|E22*|E24*) stop_if_restart_loop ;; esac
+  trap - ERR
+  # The restore must not be cut short by a second Ctrl+C or by the connection dropping.
+  trap '' INT TERM HUP
+  log "FAIL $code step='$CURRENT_STEP' what='$what' why='$why'"
+  run_rollback
+  cleanup_canary
+  bundle="$(make_support_bundle "$code" "$what" "$why")" || bundle=""
+  case "$code" in E990|E991) exit_code=4 ;; esac
+  if [ "$ROLLBACK_RESULT" = "RESTORE FAILED" ]; then exit_code=2; fi
+  printf '\n%s%s[%s] %s%s\n' "$c_bad" "$c_bold" "$code" "$what" "$c_0" >&2
+  [ -n "$why" ] && printf '\n%sWhy:%s %s\n' "$c_bold" "$c_0" "$why" >&2
+  [ -n "$todo" ] && printf '\n%sWhat to do:%s\n%s\n' "$c_bold" "$c_0" "$todo" >&2
+  printf '\n%sState of your gateway:%s %s\n' "$c_bold" "$c_0" "$ROLLBACK_RESULT" >&2
+  if [ -n "$bundle" ]; then
+    printf '\n%sSupport file:%s %s\n' "$c_bold" "$c_0" "$bundle" >&2
+    printf 'If you need help, send this file to Radware. It holds everything needed to find the cause, and\nall secrets are removed from it.\n' >&2
+  fi
+  exit "$exit_code"
+}
+
+on_unexpected_error(){
+  local rc=$? line="${BASH_LINENO[0]:-?}" func="${FUNCNAME[1]:-main}" command="$BASH_COMMAND" stack="" i
+  # With set -E this also fires inside $(...), where the caller decides what a failure means.
+  if [ "$BASH_SUBSHELL" -gt 0 ]; then return 0; fi
+  trap - ERR
+  for i in "${!FUNCNAME[@]}"; do stack+="${FUNCNAME[$i]}:${BASH_LINENO[$i]:-?} "; done
+  log "UNEXPECTED rc=$rc line=$line function=$func command=$command stack=$stack"
+  fail E999 "The installer stopped on an unexpected error while: $CURRENT_STEP" \
+    "This is a defect in the installer, not in your environment: command '$(redact_text "$command")' failed with code $rc at line $line in $func." \
+    "Please send the support file to Radware."
+}
+
+on_interrupt(){
+  trap - ERR; trap '' INT TERM HUP
+  log "INTERRUPTED during $CURRENT_STEP"
+  fail E990 "Stopped by the user during: $CURRENT_STEP" "" ""
+}
+
+# The terminal is gone, as when an SSH connection drops: nothing can be shown or asked any more. The run ends the way
+# Ctrl+C ends it, the gateway is put back, and everything that would have been shown goes to the log.
+on_hangup(){
+  trap - ERR; trap '' INT TERM HUP
+  exec >>"${LOG:-/dev/null}" 2>&1 </dev/null
+  c_ok=""; c_warn=""; c_bad=""; c_dim=""; c_bold=""; c_0=""
+  log "HANGUP during $CURRENT_STEP"
+  fail E991 "The terminal was disconnected during: $CURRENT_STEP" "" \
+    "Run the installer again when you are connected. In tmux or screen it keeps running if the connection drops."
+}
+
+add_rollback(){ ROLLBACK+=("$*"); CHANGED="yes"; }
+
+run_rollback(){
+  if [ "$CHANGED" != "yes" ]; then return 0; fi
+  if [ "$APPLIED" = "yes" ]; then printf '\n%sRestoring your gateway to how it was...%s\n' "$c_warn" "$c_0" >&2; fi
+  log "ROLLBACK begins with ${#ROLLBACK[@]} steps"
+  local i rc=0
+  for (( i=${#ROLLBACK[@]}-1; i>=0; i-- )); do
+    log "ROLLBACK ${ROLLBACK[$i]}"
+    eval "${ROLLBACK[$i]}" >> "$LOG" 2>&1 || { rc=$?; log "ROLLBACK step failed rc=$rc"; }
+  done
+  ROLLBACK=(); CHANGED="no"
+  # Only a first installation that did not finish leaves no state behind: an interrupted uninstall keeps it.
+  if [ "$COMMAND" = "install" ] && [ "$ALREADY_INSTALLED" = "no" ] && [ "$HAD_STATE" = "no" ]; then rm -f "$HOME_DIR/state.env" 2>/dev/null || true; fi
+  if [ "$GW_KIND" = "process" ]; then
+    ROLLBACK_RESULT="The files were restored. Restart your gateway by hand to return to the previous configuration."
+    return 0
+  fi
+  TARGET_ID="$GW_ID"
+  refresh_target_after_recreate || true
+  if wait_for_gateway 180 "restore"; then
+    if [ "$APPLIED" = "yes" ]; then
+      ROLLBACK_RESULT="restored to how it was before the installer ran, and answering."
+    else
+      ROLLBACK_RESULT="nothing was changed, and it is answering."
+    fi
+  else
+    ROLLBACK_RESULT="RESTORE FAILED"
+    printf '%sThe gateway did not come back after the restore. Backups are in %s%s\n' "$c_bad" "${BACKUP_DIR:-$HOME_DIR/backups}" "$c_0" >&2
+  fi
+}
+
+# Everything needed to find a cause without another round of questions.
+make_support_bundle(){
+  local code="${1:-none}" what="${2:-}" why="${3:-}" work name file archive
+  work="$LOG_DIR/support"; mkdir -p "$work" || return 1
+  {
+    printf 'Radware LiteLLM installer %s, run %s, command %s\n' "$INSTALLER_VERSION" "$RUN_ID" "$COMMAND"
+    printf 'Result code: %s\nWhat: %s\nWhy: %s\nStep: %s\nGateway state: %s\n\n' "$code" "$what" "$why" "$CURRENT_STEP" "$ROLLBACK_RESULT"
+    printf 'Gateway: runtime=%s kind=%s name=%s id=%s image=%s litellm=%s python=%s\n' "$GW_RUNTIME" "$GW_KIND" "$GW_NAME" "$GW_ID" "$GW_IMAGE" "$GW_VERSION" "$GW_PY"
+    printf 'Config: path=%s source=%s where=%s dir=%s dir-on-host=%s drop-in=%s\n' "$CONFIG_PATH" "$CONFIG_SOURCE" "$CONFIG_WHERE" "$CFG_DIR" "$CFG_DIR_HOST" "$DROP_IN"
+    printf 'Compose: project=%s service=%s workdir=%s files=%s envfile=%s persist=%s:%s persist-in=%s config-host=%s\n' "$COMPOSE_PROJECT" "$COMPOSE_SERVICE" "$COMPOSE_WORKDIR" "$COMPOSE_FILES" "$COMPOSE_ENVFILE" "$PERSIST_KIND" "$PERSIST_PATH" "$PERSIST_IN_ARG" "$CONFIG_HOST"
+    printf 'Kubernetes: ns=%s resource=%s container=%s helm=%s replicas=%s\n' "$K8S_NS" "$K8S_RESOURCE" "$K8S_CONTAINER" "$K8S_HELM" "$GW_REPLICAS"
+    printf 'Systemd unit: %s pid: %s\n' "$SYSTEMD_UNIT" "$GW_PID"
+    printf 'Port=%s workers=%s uid=%s scope=%s endpoint=%s agent=%s policy-blocks=%s proxy=%s ca=%s\n' "$GW_PORT" "$GW_WORKERS" "$TARGET_UID" "$PROMPT_SCOPE" "$ENDPOINT" "$RADWARE_AGENT" "$KEY_POLICY_BLOCKS" "$(redact_text "$PROXY_URL")" "$CA_IN_TARGET"
+    printf 'Baseline: model=%s benign=%s\n\nWarnings:\n' "$BASELINE_MODEL" "$BASELINE_BENIGN"
+    for name in "${WARNINGS[@]:-}"; do printf '  %s\n' "$name"; done
+  } 2>/dev/null | redact_stream > "$work/REPORT.txt"
+  {
+    uname -a; cat /etc/os-release 2>/dev/null | head -4; id
+    df -h "$HOME_DIR" 2>/dev/null | tail -1
+    command -v getenforce >/dev/null 2>&1 && printf 'selinux: %s\n' "$(getenforce 2>/dev/null)"
+    command -v aa-status >/dev/null 2>&1 && printf 'apparmor: present\n'
+    for name in docker podman systemctl; do command -v "$name" >/dev/null 2>&1 && printf '%s: %s\n' "$name" "$("$name" --version 2>&1 | head -1)"; done
+    command -v kubectl >/dev/null 2>&1 && printf 'kubectl: %s\n' "$(kubectl version --client 2>&1 | head -1)"
+    command -v helm >/dev/null 2>&1 && printf 'helm: %s\n' "$(helm version --short 2>&1 | head -1)"
+    docker compose version 2>/dev/null | head -1
+    env | grep -iE '^(https?|no|all)_proxy=' || true
+  } 2>/dev/null | redact_stream > "$work/host.txt"
+  if [ -n "$CTR" ]; then
+    {
+      "$CTR" ps -a --format '{{.Names}} | {{.Image}} | {{.Status}} | {{.Ports}}' 2>/dev/null
+    } | redact_stream > "$work/containers.txt"
+    for name in "$GW_NAME" "$GW_NAME-radware-canary" "$GW_NAME-radware-old"; do
+      [ -n "$name" ] || continue
+      if "$CTR" inspect "$name" >/dev/null 2>&1; then
+        "$CTR" inspect "$name" 2>/dev/null | redact_inspect > "$work/inspect-$name.json" || true
+        "$CTR" logs --tail 600 "$name" 2>&1 | redact_stream > "$work/logs-$name.txt" || true
+      fi
+    done
+  fi
+  if [ "$GW_RUNTIME" = "k8s" ] && [ -n "$K8S_RESOURCE" ]; then
+    "${KUBECTL[@]}" -n "$K8S_NS" get "$K8S_RESOURCE" -o yaml 2>/dev/null | redact_stream > "$work/k8s-resource.yaml" || true
+    "${KUBECTL[@]}" -n "$K8S_NS" get pods -o wide 2>/dev/null | redact_stream > "$work/k8s-pods.txt" || true
+    "${KUBECTL[@]}" -n "$K8S_NS" get events --sort-by=.lastTimestamp 2>/dev/null | tail -40 | redact_stream > "$work/k8s-events.txt" || true
+    "${KUBECTL[@]}" -n "$K8S_NS" logs "$K8S_RESOURCE" -c "$K8S_CONTAINER" --tail=600 2>&1 | redact_stream > "$work/k8s-logs.txt" || true
+  fi
+  if [ -n "$SYSTEMD_UNIT" ]; then
+    systemctl status "$SYSTEMD_UNIT" --no-pager 2>&1 | redact_stream > "$work/systemd-status.txt" || true
+    journalctl -u "$SYSTEMD_UNIT" -n 600 --no-pager 2>&1 | redact_stream > "$work/systemd-journal.txt" || true
+  fi
+  if [ -n "$GW_RUNTIME" ] && [ -n "$GW_PY" ] && target_alive_for_exec; then
+    helper_quiet probe < /dev/null > "$work/probe.txt" 2>&1 || true
+    if [ -n "$CONFIG_PATH" ]; then helper_quiet config-info "$CONFIG_PATH" < /dev/null > "$work/config-info.txt" 2>&1 || true; fi
+    helper_quiet net "${ENDPOINT:-$NEW_ENDPOINT}" "$CA_IN_TARGET" < <(printf '%s\n' "$PROXY_URL") > "$work/network.txt" 2>&1 || true
+    helper_quiet decisions "${DIAG_PATH:-$DIAGNOSTICS_IN_TARGET}" < /dev/null > "$work/decisions.txt" 2>&1 || true
+    helper_quiet routes < <(gateway_access_log || true) > "$work/routes.txt" 2>&1 || true
+    if [ -n "$CONFIG_PATH" ]; then
+      target_exec "$GW_PY" -c 'import sys;sys.stdout.write(open(sys.argv[1]).read())' "$CONFIG_PATH" < /dev/null 2>/dev/null | redact_stream > "$work/config-original-redacted.yaml" || true
+    fi
+    for file in "$work"/probe.txt "$work"/config-info.txt "$work"/network.txt "$work"/decisions.txt "$work"/routes.txt; do
+      if [ -f "$file" ]; then redact_stream < "$file" > "$file.tmp" && mv "$file.tmp" "$file"; fi
+    done
+  fi
+  for file in "$HOME_DIR/runtime/$WRAPPER_NAME" "$HOME_DIR/runtime/compose-override.yaml" "$HOME_DIR/key/settings.json"; do
+    if [ -f "$file" ]; then redact_stream < "$file" > "$work/$(basename "$file")" || true; fi
+  done
+  [ -f "$HOME_DIR/state.env" ] && redact_stream < "$HOME_DIR/state.env" > "$work/state.env" || true
+  # --persist-in: their two files as they are now, this run's copies from before, what differs, and their folders.
+  local own_compose="${PERSIST_IN_FILE:-$PERSIST_PATH}" pair kind now before copies="$BACKUP_DIR"
+  if [ -n "$PERSIST_IN_ARG" ] || [ "$PERSIST_KIND" = "infiles" ]; then
+    # A support file asked for later: the copies of the latest run that changed the files.
+    if [ -z "$copies" ]; then copies="$(ls -td "$HOME_DIR"/backups/*/ 2>/dev/null | while IFS= read -r d; do [ -f "$d/compose-file.before" ] && { printf '%s' "${d%/}"; break; }; done || true)"; fi
+    {
+      printf 'persist-in argument: %s\ncompose file: %s\nconfiguration on this machine: %s\ncopies from before: %s\n' "$PERSIST_IN_ARG" "$own_compose" "$CONFIG_HOST" "${copies:-none}"
+      for file in "$own_compose" "$CONFIG_HOST"; do
+        [ -n "$file" ] || continue
+        printf '\n== %s\n' "$file"
+        ls -laZ "$(dirname "$file")" 2>/dev/null || ls -la "$(dirname "$file")" 2>&1 || true
+        printf 'lines marked %s: %s\n' "$OWN_MARK" "$(grep -c "$OWN_MARK" "$file" 2>/dev/null || true)"
+      done
+      printf '\ncopies kept for uninstall:\n'; ls -la "$HOME_DIR/original" 2>&1 || true
+      if [ -n "$copies" ]; then printf '\ncopies from before:\n'; ls -la "$copies" 2>&1 || true; fi
+      true
+    } 2>/dev/null | redact_stream > "$work/persist-in.txt" || true
+    for pair in "compose|$own_compose" "config|$CONFIG_HOST"; do
+      kind="${pair%%|*}"; now="${pair#*|}"; before="${copies:+$copies/$kind-file.before}"
+      [ -n "$now" ] && [ -f "$now" ] && redact_stream < "$now" > "$work/persist-$kind-now.txt" || true
+      if [ -n "$before" ] && [ -f "$before" ]; then
+        redact_stream < "$before" > "$work/persist-$kind-before.txt" || true
+        [ -f "$work/persist-$kind-now.txt" ] && diff -u "$work/persist-$kind-before.txt" "$work/persist-$kind-now.txt" > "$work/persist-$kind.diff" 2>&1 || true
+      fi
+    done
+  fi
+  cp "$LOG" "$work/wizard.log" 2>/dev/null || true
+  # Earlier runs too: the question is often about the install that happened yesterday. Already scrubbed when written.
+  local earlier count=0
+  while IFS= read -r earlier; do
+    if [ "$earlier" != "$LOG" ] && [ "$count" -lt 5 ]; then
+      count=$((count + 1))
+      redact_stream < "$earlier" > "$work/earlier-$(basename "$(dirname "$earlier")").log" || true
+    fi
+  done < <(ls -t "$HOME_DIR"/logs/*/wizard.log 2>/dev/null || true)
+  # Last line of defence: the file is not written if a known secret survived.
+  if a_secret_is_in "$work"; then
+    local f; while IFS= read -r f; do redact_stream < "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done < <(find "$work" -type f)
+    if a_secret_is_in "$work"; then rm -rf "$work"; return 1; fi
+  fi
+  archive="$LOG_DIR/radware-litellm-support-$RUN_ID.tar.gz"
+  tar -czf "$archive" -C "$LOG_DIR" support 2>/dev/null || return 1
+  chmod 600 "$archive" 2>/dev/null || true
+  rm -rf "$work"
+  printf '%s' "$archive"
+}
+
+# ------------------------------------------------------------------------------------- running things in the gateway
+
+# Runs a program in a gateway process's place: as its owner and in its folder. Its paths come from a command line that
+# any local user can write, so they never run with more rights than that process has.
+as_uid(){ # uid gid folder command...
+  local uid="$1" gid="$2" folder="$3"; shift 3
+  if [ "$uid" != "$(id -u)" ]; then
+    [ "$(id -u)" = 0 ] || return 126
+    if command -v setpriv >/dev/null 2>&1; then set -- setpriv --reuid="$uid" --regid="$gid" --clear-groups "$@"
+    elif command -v runuser >/dev/null 2>&1; then set -- runuser -u "$(id -un "$uid")" -- "$@"
+    else return 126; fi
+  fi
+  ( cd "$folder" 2>/dev/null || cd /; exec "$@" )
+}
+
+as_process(){ # pid command...
+  local pid="$1" uid gid; shift
+  uid="$(stat -c %u "/proc/$pid" 2>/dev/null)" && gid="$(stat -c %g "/proc/$pid" 2>/dev/null)" || return 126
+  as_uid "$uid" "$gid" "/proc/$pid/cwd" "$@"
+}
+
+target_exec(){
+  case "$GW_RUNTIME" in
+    docker|podman)
+      if [ "$("$CTR" inspect -f '{{.State.Running}} {{.State.Restarting}}' "$TARGET_ID" 2>/dev/null)" = "true false" ]; then
+        timeout 900 "$CTR" exec -i "$TARGET_ID" "$@"
+      else
+        # A gateway that is down is when undoing the change matters most: its image still has the Python.
+        local python="$1"; shift
+        timeout 300 "$CTR" run --rm -i --network none --entrypoint "$python" "$("$CTR" inspect -f '{{.Config.Image}}' "$TARGET_ID")" "$@"
+      fi
+      ;;
+    k8s) timeout 900 "${KUBECTL[@]}" -n "$K8S_NS" exec -i "$K8S_RESOURCE" -c "$K8S_CONTAINER" -- "$@" ;;
+    process)
+      if [ -n "$GW_PID" ] && [ -d "/proc/$GW_PID" ]; then as_process "$GW_PID" "$@"
+      else as_uid "${TARGET_UID:-0}" "$(id -g "${TARGET_UID:-0}" 2>/dev/null || printf 0)" / "$@"; fi
+      ;;
+    *) return 127 ;;
+  esac
+}
+
+target_alive_for_exec(){
+  case "$GW_RUNTIME" in
+    docker|podman) [ "$("$CTR" inspect -f '{{.State.Running}}' "$TARGET_ID" 2>/dev/null)" = "true" ] ;;
+    k8s) "${KUBECTL[@]}" -n "$K8S_NS" exec "$K8S_RESOURCE" -c "$K8S_CONTAINER" -- "$GW_PY" -c "1" >/dev/null 2>&1 ;;
+    process) [ -n "$GW_PY" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+helper_quiet(){
+  local pid_arg=()
+  if [ -n "$GW_PID" ]; then pid_arg=("--environ-from-pid=$GW_PID"); fi
+  { printf '%s\n' "$HELPER_B64"; cat; } | target_exec "$GW_PY" -c "$BOOT" ${pid_arg[@]+"${pid_arg[@]}"} "$@"
+}
+
+# helper <command> [args]: stdin passes through; results land in R[key]. Never in a pipeline.
+helper(){
+  local out rc=0 err="$LOG_DIR/.helper-stderr" key value
+  log "helper ${*:1:4}"
+  out="$(helper_quiet "$@" 2>"$err")" || rc=$?
+  R=()
+  while IFS=$'\t' read -r key value; do
+    [ -n "$key" ] && R["$key"]="$value"
+  done <<<"$out"
+  case "${1:-}" in
+    run-args|compose-override|k8s-patch|k8s-unpatch|put-file) ;;
+    *) log_block "$out" ;;
+  esac
+  log_block "$(tail -n 20 "$err" 2>/dev/null | grep -vE 'UserWarning|warnings.warn')"
+  for key in "${!R[@]}"; do
+    case "$key" in
+      *_traceback|*_body) log "decoded $key:"; log_block "$(printf '%s' "${R[$key]}" | base64 -d 2>/dev/null)" ;;
+    esac
+  done
+  log "helper exit=$rc"
+  return $rc
+}
+
+r(){ printf '%s' "${R[$1]:-}"; }
+
+json_str(){ local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
+
+# ------------------------------------------------------------------------------------- arguments and prompts
+
+usage(){ awk 'NR == 1 { next } !/^#/ || /Windows line endings/ { exit } { sub(/^# ?/, ""); print }' "$SELF"; exit 0; }
+
+parse_args(){
+  case "${1:-}" in
+    install|check|status|test|rotate-key|uninstall|support) COMMAND="$1"; shift ;;
+    -h|--help|help) usage ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --gateway) GATEWAY_ARG="$2"; shift 2 ;;
+      --namespace|-n) NAMESPACE_ARG="$2"; shift 2 ;;
+      --key-file) KEY_FILE="$2"; shift 2 ;;
+      --gateway-key-file) GATEWAY_KEY_FILE="$2"; shift 2 ;;
+      --endpoint) ENDPOINT_ARG="${2%/}"; shift 2 ;;
+      --proxy) PROXY_URL="$2"; shift 2 ;;
+      --ca-file) CA_FILE_ARG="$2"; shift 2 ;;
+      --fail-mode) FAIL_MODE="$2"; FAIL_MODE_SET="yes"; shift 2 ;;
+      --on-block) ON_BLOCK="$2"; shift 2 ;;
+      --no-model-calls) MODEL_CALLS="no"; shift ;;
+      --allow-no-block) ALLOW_NO_BLOCK="yes"; shift ;;
+      --dry-run) DRY_RUN="yes"; shift ;;
+      --yes|-y) ASSUME_YES="yes"; shift ;;
+      --purge) PURGE="yes"; shift ;;
+      --home) HOME_DIR="${2%/}"; shift 2 ;;
+      --persist-in) PERSIST_IN_ARG="$2"; shift 2 ;;
+      --start-timeout) START_TIMEOUT="$2"; shift 2 ;;
+      -h|--help) usage ;;
+      *) printf 'Unknown option: %s (see --help)\n' "$1" >&2; exit 64 ;;
+    esac
+  done
+  case "$FAIL_MODE" in close|open) ;; *) printf -- '--fail-mode must be close or open\n' >&2; exit 64 ;; esac
+  case "$ON_BLOCK" in message|error) ;; *) printf -- '--on-block must be message or error\n' >&2; exit 64 ;; esac
+}
+
+tty_available(){ [ -t 0 ] || { : < /dev/tty; } 2>/dev/null; }
+
+ask(){ # ask VAR "question" [default]
+  local answer="" prompt="$2" default="${3:-}"
+  [ -n "$default" ] && prompt="$prompt [$default]"
+  if [ -t 0 ]; then read -r -p "  $prompt: " answer; else read -r -p "  $prompt: " answer < /dev/tty; fi
+  printf -v "$1" '%s' "${answer:-$default}"
+}
+
+ask_secret(){ # ask_secret VAR "question"
+  local answer=""
+  if [ -t 0 ]; then read -r -s -p "  $2: " answer; else read -r -s -p "  $2: " answer < /dev/tty; fi
+  printf '\n'
+  printf -v "$1" '%s' "$answer"
+}
+
+confirm(){ # confirm "question" -> default no
+  if [ "$ASSUME_YES" = "yes" ]; then return 0; fi
+  if ! tty_available; then return 1; fi
+  local answer=""
+  if [ -t 0 ]; then read -r -p "  $1 [y/N]: " answer; else read -r -p "  $1 [y/N]: " answer < /dev/tty; fi
+  case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+# ------------------------------------------------------------------------------------- step: this machine
+
+need_tools(){
+  local missing="" tool
+  for tool in sed awk grep tar gzip base64 sha256sum mktemp date tail head find; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+  done
+  if [ -n "$missing" ]; then
+    fail E101 "Required system tools are missing:$missing" "The installer needs these basic tools on this machine." "Install them with your package manager and run the installer again."
+  fi
+}
+
+elevate_if_needed(){
+  [ "$(id -u)" = 0 ] && return 0
+  if command -v kubectl >/dev/null 2>&1 && [ "$HOME_DIR" != "/opt/radware-litellm" ]; then return 0; fi
+  if command -v sudo >/dev/null 2>&1 && [ -f "$SELF" ]; then
+    printf 'This needs administrator rights, asking sudo...\n' >&2
+    exec sudo -E bash "$SELF" "$@"
+  fi
+  printf 'Please run this as root:  sudo bash install.sh\n' >&2
+  exit 77
+}
+
+check_machine(){
+  need_tools
+  ((BASH_VERSINFO[0] >= 4)) || fail E102 "This needs bash 4 or newer (found $BASH_VERSION)." "" "Run it on the gateway host, which normally has a current bash."
+  local free_kb
+  free_kb="$(df -Pk "$(dirname "$HOME_DIR")" 2>/dev/null | awk 'NR==2{print $4}')"
+  if [ -n "$free_kb" ] && [ "$free_kb" -lt 20480 ]; then
+    fail E103 "Less than 20 MB free under $(dirname "$HOME_DIR")." "The installer keeps backups and logs there." "Free some space, or use --home DIR."
+  fi
+  local sum
+  sum="$(printf '%s' "$MODULE_B64" | base64 -d | sha256sum | cut -d' ' -f1)"
+  if [ "$sum" != "$MODULE_SHA256" ]; then
+    fail E104 "This copy of the installer is damaged (checksum mismatch)." "The file was changed or cut off in transfer." "Copy install.sh again, and compare it with the SHA256 Radware sent."
+  fi
+  ok "$(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-$(uname -s)}"), installer $INSTALLER_VERSION"
+}
+
+# ------------------------------------------------------------------------------------- step: find the gateway
+
+declare -a CANDIDATES=()
+
+python_in_container(){ # container runtime id -> prints a python that can import litellm
+  local bin="$1" id="$2" py
+  for py in python python3 /usr/local/bin/python /app/.venv/bin/python /opt/venv/bin/python /venv/bin/python; do
+    if timeout 25 "$bin" exec "$id" "$py" -B -c 'import importlib.util as u,sys;sys.exit(0 if u.find_spec("litellm") else 1)' >/dev/null 2>&1; then
+      printf '%s' "$py"; return 0
+    fi
+  done
+  return 1
+}
+
+find_containers(){ # runtime binary
+  local bin="$1" id line lowered py deep=()
+  local ids
+  ids="$(timeout 30 "$bin" ps -q 2>/dev/null)" || return 0
+  for id in $ids; do
+    line="$("$bin" inspect -f '{{.Name}}|{{.Config.Image}}|{{.Config.Entrypoint}}|{{.Config.Cmd}}|{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | cut -d= -f1 | tr '\n' ' ')" || continue
+    lowered="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
+    case "$lowered" in
+      *radware-canary*) continue ;;
+      *litellm*)
+        if py="$(python_in_container "$bin" "$id")"; then
+          CANDIDATES+=("$bin|$id|$py|$("$bin" inspect -f '{{.Name}}' "$id" | sed 's#^/##')")
+        fi
+        ;;
+      *) deep+=("$id") ;;
+    esac
+  done
+  # A renamed image, e.g. model-gateway in a private registry: look inside.
+  if [ ${#CANDIDATES[@]} -eq 0 ] && [ ${#deep[@]} -le 60 ]; then
+    for id in "${deep[@]:-}"; do
+      [ -n "$id" ] || continue
+      if py="$(python_in_container "$bin" "$id")"; then
+        CANDIDATES+=("$bin|$id|$py|$("$bin" inspect -f '{{.Name}}' "$id" | sed 's#^/##')")
+      fi
+    done
+  fi
+}
+
+find_kubectl(){
+  if command -v kubectl >/dev/null 2>&1; then KUBECTL=(kubectl)
+  elif command -v k3s >/dev/null 2>&1; then KUBECTL=(k3s kubectl)
+  elif command -v microk8s >/dev/null 2>&1; then KUBECTL=(microk8s kubectl)
+  elif command -v oc >/dev/null 2>&1; then KUBECTL=(oc)
+  else return 1; fi
+  timeout 25 "${KUBECTL[@]}" get --raw /version >/dev/null 2>&1
+}
+
+# A name proves nothing, such as an application with a LITELLM_API_KEY: the container itself says whether it has the package.
+# Not allowed to look inside, or no pod running: it stays a candidate, and the next steps say why nothing can be read.
+k8s_lacks_litellm(){ # namespace resource container
+  local py answer
+  while IFS= read -r py; do
+    answer="$(timeout 25 "${KUBECTL[@]}" -n "$1" exec "$2" -c "$3" -- "$py" -B -c 'import importlib.util as u;print("has" if u.find_spec("litellm") else "none")' 2>&1 </dev/null)"
+    case "$answer" in
+      *has) return 1 ;;
+      *none|*"executable file not found"*|*"no such file or directory"*) ;;
+      *) return 1 ;;
+    esac
+  done < <(k8s_pythons "$1" "$2" "$3")
+  return 0
+}
+
+# Where a container's Python can be: beside the program its command starts, then the usual places.
+k8s_pythons(){ # namespace resource container
+  local first
+  first="$(timeout 25 "${KUBECTL[@]}" -n "$1" get "$2" -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$3\")].command[0]}" 2>/dev/null)"
+  case "$first" in /*) printf '%s
+' "$(dirname "$first")/python" "$(dirname "$first")/python3" ;; esac
+  printf '%s
+' python python3 /app/.venv/bin/python /opt/venv/bin/python /venv/bin/python
+}
+
+find_kubernetes(){
+  find_kubectl || return 0
+  local ns_args=(-A) line ns kind name containers
+  [ -n "$NAMESPACE_ARG" ] && ns_args=(-n "$NAMESPACE_ARG")
+  local template='{range .items[*]}{.metadata.namespace}{"\t"}{.kind}{"\t"}{.metadata.name}{"\t"}{range .spec.template.spec.containers[*]}{.name}{"="}{.image}{" "}{.args}{" "}{.env[*].name}{";"}{end}{"\n"}{end}'
+  while IFS=$'\t' read -r ns kind name containers; do
+    [ -n "$name" ] || continue
+    local lowered; lowered="$(printf '%s %s' "$name" "$containers" | tr '[:upper:]' '[:lower:]')"
+    case "$lowered" in
+      *litellm*) ;;
+      *) [ "$name" = "$GATEWAY_ARG" ] || continue ;;
+    esac
+    local container; container="$(printf '%s' "$containers" | tr ';' '\n' | grep -iE '^[^=]*litellm[^=]*=' | head -1 | cut -d= -f1)"
+    [ -n "$container" ] || container="$(printf '%s' "$containers" | tr ';' '\n' | grep -iE '^[^ ]*litellm' | head -1 | cut -d= -f1)"
+    [ -n "$container" ] || container="$(printf '%s' "$containers" | tr ';' '\n' | grep -i litellm | head -1 | cut -d= -f1)"
+    [ -n "$container" ] || container="$(printf '%s' "$containers" | cut -d= -f1)"
+    if k8s_lacks_litellm "$ns" "$kind/$name" "$container"; then continue; fi
+    CANDIDATES+=("k8s|$ns|$kind/$name|$container|$name")
+  done < <(timeout 40 "${KUBECTL[@]}" get deployment,statefulset "${ns_args[@]}" -o jsonpath="$template" 2>/dev/null || true)
+}
+
+find_processes(){
+  local pid args
+  while read -r pid args; do
+    [ -n "$pid" ] || continue
+    [ "$pid" = "$$" ] && continue
+    case "$args" in *radware_helper*|*install.sh*) continue ;; esac
+    case "$args" in
+      *bin/litellm*|*"litellm --"*|*"litellm.proxy"*)
+        if grep -qE 'docker|containerd|kubepods|libpod|crio' "/proc/$pid/cgroup" 2>/dev/null; then continue; fi
+        local py="" first="" second=""
+        { IFS= read -r -d '' first; IFS= read -r -d '' second; } 2>/dev/null < "/proc/$pid/cmdline" || true
+        for py in "$first" "$(dirname "$first")/python" "$(dirname "$second")/python" "$(readlink "/proc/$pid/exe" 2>/dev/null || true)"; do
+          if [ -n "$py" ] && as_process "$pid" timeout 25 "$py" -B -c 'import importlib.util as u,sys;sys.exit(0 if u.find_spec("litellm") else 1)' >/dev/null 2>&1; then
+            CANDIDATES+=("process|$pid|$py|litellm-pid-$pid")
+            break
+          fi
+        done
+        ;;
+    esac
+  done < <(ps -eo pid=,args= 2>/dev/null)
+}
+
+podman_in_use(){ return 0; }
+
+find_gateway(){
+  CANDIDATES=()
+  # Running again: the gateway installed before is the one meant, unless another is named.
+  if [ -z "$GATEWAY_ARG" ] && [ -f "$HOME_DIR/state.env" ]; then
+    GATEWAY_ARG="$(. "$HOME_DIR/state.env"; printf '%s' "${GW_NAME:-}")"
+    log "gateway from the previous install: $GATEWAY_ARG"
+  fi
+  if command -v docker >/dev/null 2>&1 && timeout 25 docker ps -q >/dev/null 2>&1; then find_containers docker; fi
+  if command -v podman >/dev/null 2>&1 && podman_in_use && ! { command -v docker >/dev/null 2>&1 && docker --version 2>/dev/null | grep -qi podman; }; then
+    if timeout 25 podman ps -q >/dev/null 2>&1; then find_containers podman; fi
+  fi
+  find_kubernetes
+  find_processes
+  log "candidates: ${CANDIDATES[*]:-none}"
+
+  if [ -n "$GATEWAY_ARG" ]; then
+    local kept=() item
+    for item in "${CANDIDATES[@]:-}"; do
+      case "$item" in *"|$GATEWAY_ARG"|*"/$GATEWAY_ARG"*|*"|$GATEWAY_ARG|"*) kept+=("$item") ;; esac
+    done
+    CANDIDATES=("${kept[@]:-}")
+    [ -n "${CANDIDATES[0]:-}" ] || CANDIDATES=()
+    if [ ${#CANDIDATES[@]} -eq 0 ]; then
+      if [ -f "$HOME_DIR/state.env" ]; then
+        fail E201 "The gateway '$GATEWAY_ARG', where the protection was installed, is not running." "" "Start it. If it does not start because of the protection, restore it with: sudo bash $HOME_DIR/install.sh uninstall"
+      fi
+      fail E201 "No running LiteLLM gateway is named '$GATEWAY_ARG'." "" "Run without --gateway to see what the installer finds."
+    fi
+  fi
+
+  if [ ${#CANDIDATES[@]} -eq 0 ]; then
+    fail E200 "No running LiteLLM gateway was found on this machine." \
+      "The installer looked at running Docker and Podman containers (including ones with a renamed image), Kubernetes through kubectl, and host processes." \
+      "Run the installer on the machine that runs the LiteLLM gateway, while the gateway is up. If you use Kubernetes, run it where kubectl reaches the cluster."
+  fi
+
+  local chosen="${CANDIDATES[0]}"
+  if [ ${#CANDIDATES[@]} -gt 1 ]; then
+    say "  Several gateways were found:"
+    local i=1 item
+    for item in "${CANDIDATES[@]}"; do say "    $i) ${item##*|} (${item%%|*})"; i=$((i + 1)); done
+    if ! tty_available || [ "$ASSUME_YES" = "yes" ]; then
+      fail E202 "Several gateways were found and none was chosen." "" "Run again with --gateway NAME."
+    fi
+    local pick=""
+    ask pick "Which one" "1"
+    case "$pick" in
+      ''|*[!0-9]*) fail E202 "That is not one of the numbers." "" "Run again, or use --gateway NAME." ;;
+    esac
+    if [ "$pick" -lt 1 ] || [ "$pick" -gt ${#CANDIDATES[@]} ]; then fail E202 "That is not one of the numbers." "" "Run again, or use --gateway NAME."; fi
+    chosen="${CANDIDATES[$((pick - 1))]}"
+  fi
+
+  local kind_token="${chosen%%|*}"
+  case "$kind_token" in
+    docker|podman)
+      GW_RUNTIME="$kind_token"; CTR="$kind_token"
+      IFS='|' read -r _ GW_ID GW_PY GW_NAME <<<"$chosen"
+      GW_ID="${GW_ID:0:12}"; TARGET_ID="$GW_ID"
+      ;;
+    k8s)
+      GW_RUNTIME="k8s"; GW_KIND="k8s"
+      IFS='|' read -r _ K8S_NS K8S_RESOURCE K8S_CONTAINER GW_NAME <<<"$chosen"
+      K8S_RESOURCE="$(printf '%s' "$K8S_RESOURCE" | tr '[:upper:]' '[:lower:]')"
+      GW_PY="python"
+      local py; while IFS= read -r py; do
+        if target_exec "$py" -B -c 'import importlib.util as u,sys;sys.exit(0 if u.find_spec("litellm") else 1)' </dev/null >/dev/null 2>&1; then GW_PY="$py"; break; fi
+      done < <(k8s_pythons "$K8S_NS" "$K8S_RESOURCE" "$K8S_CONTAINER")
+      ;;
+    process)
+      GW_RUNTIME="process"
+      IFS='|' read -r _ GW_PID GW_PY GW_NAME <<<"$chosen"
+      ;;
+  esac
+  load_gateway_facts
+}
+
+stop_if_restart_loop(){
+  case "$GW_RUNTIME" in docker|podman) assert_gateway_is_stable 25 ;; esac
+}
+
+# A gateway that keeps restarting answers some checks and not others, which would mislead every message after this.
+assert_gateway_is_stable(){ # [seconds to watch]
+  local first second restarting
+  first="$("$CTR" inspect -f '{{.RestartCount}}' "$GW_ID" 2>/dev/null || printf 0)"
+  sleep "${1:-3}"
+  second="$("$CTR" inspect -f '{{.RestartCount}}' "$GW_ID" 2>/dev/null || printf 0)"
+  restarting="$("$CTR" inspect -f '{{.State.Restarting}}' "$GW_ID" 2>/dev/null || printf false)"
+  if [ "$first" = "$second" ] && [ "$restarting" = "false" ]; then return 0; fi
+  local text; text="$("$CTR" logs --tail 40 "$GW_ID" 2>&1 || true)"
+  log_block "$text"
+  if [ -f "$HOME_DIR/state.env" ]; then
+    fail E203 "The gateway '$GW_NAME', where the protection is installed, keeps restarting." "$(explain_start_failure "$text")" "Restore it with: sudo bash $HOME_DIR/install.sh uninstall"
+  fi
+  fail E203 "The gateway '$GW_NAME' keeps restarting." "$(explain_start_failure "$text")" "Fix the gateway first, then run the installer again."
+}
+
+dir_writable(){ touch "$1/.radware-write-test" 2>/dev/null && rm -f "$1/.radware-write-test"; }
+
+load_gateway_facts(){
+  case "$GW_RUNTIME" in
+    docker|podman)
+      assert_gateway_is_stable
+      helper inspect-docker < <("$CTR" inspect "$GW_ID") || fail E210 "Could not read how the gateway container is set up." "$(r helper_error)" "Please send the support file to Radware."
+      GW_IMAGE="$(r image)"; CONFIG_PATH="$(r config_path)"; CONFIG_SOURCE="$(r config_source)"; CONFIG_WHERE="$(r config_where)"
+      GW_PORT="$(r port)"; GW_WORKERS="$(r workers)"; CFG_DIR="$(r cfg_dir)"; CFG_DIR_HOST="$(r cfg_dir_host)"; WRAPPER_PATH="$(r wrapper_path)"
+      COMPOSE_PROJECT="$(r compose_project)"; COMPOSE_SERVICE="$(r compose_service)"; COMPOSE_WORKDIR="$(r compose_workdir)"
+      COMPOSE_FILES="$(r compose_files)"; COMPOSE_ENVFILE="$(r compose_envfile)"; ORIGINAL_RESTART="$(r restart_policy)"
+      CONFIG_HOST="$(r config_host)"
+      local swarm; swarm="$(r swarm_service)"
+      if [ -n "$swarm" ]; then GW_KIND="swarm"
+      elif [ -n "$COMPOSE_PROJECT" ] && [ -n "$COMPOSE_SERVICE" ] && compose_usable && compose_matches_running; then GW_KIND="compose"
+      else GW_KIND="run"
+      fi
+      if [ "$GW_KIND" = "compose" ]; then
+        GW_REPLICAS="$("$CTR" ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$COMPOSE_SERVICE" | wc -l | tr -d ' ')"
+      fi
+      if [ -n "$CFG_DIR_HOST" ]; then
+        # The config's folder is shared from the host: the files can simply sit next to the config.
+        local inner; inner="$(r cfg_dir)"
+        local dest; dest="$("$CTR" inspect -f '{{range .Mounts}}{{.Destination}}|{{.Source}}{{"\n"}}{{end}}' "$GW_ID" | awk -F'|' -v d="$inner" 'index(d"/", $1"/")==1 {print length($1)"|"$0}' | sort -t'|' -k1,1nr | head -1 | cut -d'|' -f2)"
+        local rel="${inner#"$dest"}"
+        CFG_DIR_HOST="${CFG_DIR_HOST%/}$rel"
+        DROP_IN="no"
+        if [ -d "$CFG_DIR_HOST" ] && dir_writable "$CFG_DIR_HOST"; then DROP_IN="yes"; fi
+      fi
+      ;;
+    k8s)
+      helper inspect-k8s "$K8S_CONTAINER" < <("${KUBECTL[@]}" -n "$K8S_NS" get "$K8S_RESOURCE" -o json) || fail E210 "Could not read how the gateway is set up in Kubernetes." "$(r helper_error)" "Please send the support file to Radware."
+      GW_IMAGE="$(r image)"; CONFIG_PATH="$(r config_path)"; CONFIG_SOURCE="$(r config_source)"; CONFIG_WHERE="$(r config_where)"
+      GW_PORT="$(r port)"; GW_WORKERS="$(r workers)"; GW_REPLICAS="$(r replicas)"; K8S_HELM="$(r helm_release)"
+      CFG_DIR="$(r cfg_dir)"; WRAPPER_PATH="$(r wrapper_path)"
+      ;;
+    process)
+      local argv=() item
+      while IFS= read -r -d '' item; do argv+=("$item"); done < "/proc/$GW_PID/cmdline"
+      local index
+      for index in "${!argv[@]}"; do
+        case "${argv[$index]}" in
+          --config|-c) CONFIG_PATH="${argv[$((index + 1))]:-}"; CONFIG_WHERE="cmd"; CONFIG_SOURCE="arg" ;;
+          --config=*) CONFIG_PATH="${argv[$index]#--config=}"; CONFIG_WHERE="cmd"; CONFIG_SOURCE="arg" ;;
+          --port) GW_PORT="${argv[$((index + 1))]:-4000}" ;;
+          --port=*) GW_PORT="${argv[$index]#--port=}" ;;
+          --num_workers) GW_WORKERS="${argv[$((index + 1))]:-1}" ;;
+        esac
+      done
+      if [ -z "$CONFIG_PATH" ]; then
+        CONFIG_PATH="$(tr '\0' '\n' < "/proc/$GW_PID/environ" 2>/dev/null | sed -n 's/^CONFIG_FILE_PATH=//p')"
+        if [ -n "$CONFIG_PATH" ]; then CONFIG_WHERE="env"; CONFIG_SOURCE="env"; fi
+      fi
+      if [ -n "$CONFIG_PATH" ] && [ "${CONFIG_PATH#/}" = "$CONFIG_PATH" ]; then CONFIG_PATH="$(readlink "/proc/$GW_PID/cwd")/$CONFIG_PATH"; fi
+      CFG_DIR="$(dirname "${CONFIG_PATH:-$(readlink "/proc/$GW_PID/cwd")/x}")"; CFG_DIR_HOST="$CFG_DIR"; DROP_IN="yes"
+      WRAPPER_PATH="$CFG_DIR/$WRAPPER_NAME"; GW_IMAGE="$GW_PY"
+      SYSTEMD_UNIT="$(grep -oE '[^/]+\.service' "/proc/$GW_PID/cgroup" 2>/dev/null | tail -1 || true)"
+      case "$SYSTEMD_UNIT" in ''|session-*|user@*) SYSTEMD_UNIT=""; GW_KIND="process" ;; *) GW_KIND="systemd" ;; esac
+      ;;
+  esac
+  helper probe </dev/null || fail E211 "Could not run a check inside the gateway." "$(r helper_error)" "Please send the support file to Radware."
+  GW_VERSION="$(r pkg_litellm)"; TARGET_UID="$(r uid)"; TMP_WRITABLE="$(r tmp_writable)"
+  if [ -z "$GW_IMAGE" ]; then GW_IMAGE="$(r python_path)"; fi
+  if [ -n "$GW_PID" ]; then TARGET_UID="$(stat -c %u "/proc/$GW_PID" 2>/dev/null || printf 0)"; fi
+  if [ "$TMP_WRITABLE" != "yes" ]; then DIAG_PATH=""; fi
+  load_known_secrets
+  local described="$GW_NAME"
+  case "$GW_KIND" in
+    compose) described="$GW_NAME (Docker Compose project $COMPOSE_PROJECT, service $COMPOSE_SERVICE)" ;;
+    run) described="$GW_NAME ($GW_RUNTIME container)" ;;
+    swarm) described="$GW_NAME (Docker Swarm)" ;;
+    k8s) described="$K8S_RESOURCE in namespace $K8S_NS" ;;
+    systemd) described="$GW_NAME (systemd service $SYSTEMD_UNIT)" ;;
+    process) described="$GW_NAME (a process on this machine)" ;;
+  esac
+  ok "$described, LiteLLM ${GW_VERSION:-unknown}"
+}
+
+# So the log and the support file can be scrubbed by value, not only by shape. Never written anywhere.
+load_known_secrets(){
+  local out key value
+  out="$(helper_quiet known-secrets ${CONFIG_PATH:+"$CONFIG_PATH"} </dev/null 2>/dev/null)" || return 0
+  while IFS=$'\t' read -r key value; do
+    if [ "$key" = "secret" ]; then SECRETS+=("$(printf '%s' "$value" | base64 -d)"); fi
+  done <<<"$out"
+  log "known secret values to scrub: ${#SECRETS[@]}"
+}
+
+# A container that a systemd service starts (Quadlet, a unit that keeps the container in the foreground, or Compose from a
+# unit) is changed through that service: a change to the container alone is undone the next time the service starts it.
+# Sets STARTED_BY and STARTED_BY_FILE. Shared with the pre-check, so both see the same thing.
+find_starting_unit(){
+  STARTED_BY=""; STARTED_BY_FILE=""
+  local unit="" label sc=(systemctl)
+  command -v systemctl >/dev/null 2>&1 || return 0
+  [ "$(id -u)" = 0 ] || sc=(systemctl --user)
+  # podman-compose puts a podman-compose@ label on every container, whether that service exists or not.
+  label="$("$CTR" inspect -f '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}' "$GW_ID" 2>/dev/null || true)"
+  case "$label" in ''|'<no value>') ;; *) if [ "$(timeout 15 "${sc[@]}" is-active "$label" 2>/dev/null || true)" = "active" ]; then unit="$label"; fi ;; esac
+  if [ -z "$unit" ]; then
+    unit="$(ps -eo unit=,args= 2>/dev/null | awk -v n="$GW_NAME" '
+      $1 ~ /\.service$/ && $1 !~ /^user@/ { cmd = $2; sub(/.*\//, "", cmd); if (cmd != "docker" && cmd != "podman") next
+        for (i = 3; i <= NF; i++) if ($i == "--name=" n || ($i == "--name" && $(i + 1) == n) || ($i == "start" && $NF == n)) { print $1; exit } }' || true)"
+  fi
+  if [ -z "$unit" ]; then
+    local f name
+    for f in /etc/systemd/system/*.service; do
+      [ -f "$f" ] || continue
+      unit_starts_gateway "$f" || continue
+      name="${f##*/}"
+      if [ "$(timeout 15 systemctl is-active "$name" 2>/dev/null || true)" = "active" ] || [ "$(timeout 15 systemctl is-enabled "$name" 2>/dev/null || true)" = "enabled" ]; then unit="$name"; break; fi
+    done
+  fi
+  [ -n "$unit" ] || return 0
+  STARTED_BY="$unit"
+  STARTED_BY_FILE="$(timeout 15 "${sc[@]}" show -p SourcePath --value "$unit" 2>/dev/null || true)"
+  [ -n "$STARTED_BY_FILE" ] || STARTED_BY_FILE="$(timeout 15 "${sc[@]}" show -p FragmentPath --value "$unit" 2>/dev/null || true)"
+}
+# Only names are compared, word by word: a unit file can hold secrets, and none of it is copied.
+unit_starts_gateway(){ # unit file
+  awk -v n="$GW_NAME" -v wd="${COMPOSE_WORKDIR%/}" -v files=",$COMPOSE_FILES," '
+    /^WorkingDirectory=/ { d = substr($0, 18); sub(/\/$/, "", d); if (wd != "" && d == wd) dir = 1 }
+    /^ExecStart=/ { m = split(substr($0, 11), t, /[ \t]+/)
+      for (i = 1; i <= m; i++) {
+        if (t[i] == "--name=" n || (t[i] == "--name" && t[i + 1] == n) || (t[i] == "start" && t[m] == n)) hit = 1
+        if (t[i] ~ /compose/) comp = 1
+        if ((t[i] == "-f" || t[i] == "--file") && index(files, "," t[i + 1] ",")) file = 1
+      } }
+    END { exit !(hit || (comp && (dir || file))) }' "$1" 2>/dev/null
+}
+
+compose_usable(){
+  COMPOSE=()
+  if [ "$CTR" = "docker" ] && docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose)
+  elif command -v podman-compose >/dev/null 2>&1; then COMPOSE=(podman-compose)
+  else
+    NOTES+=("Docker Compose is not installed here, so the gateway container will be recreated directly.")
+    return 1
+  fi
+  local file old_ifs="$IFS"
+  IFS=','; for file in $COMPOSE_FILES; do
+    if [ ! -f "$file" ]; then
+      IFS="$old_ifs"
+      NOTES+=("The Compose file $file is not on this machine, so the gateway container will be recreated directly.")
+      return 1
+    fi
+  done
+  IFS="$old_ifs"
+  [ -d "$COMPOSE_WORKDIR" ]
+}
+
+# When Compose would recreate the running container even without our change, its files no longer match it: they
+# changed after it started, or a value came from the environment of whoever started it (sudo drops it). Going through
+# Compose would apply that too, and the undo could not give back the container that runs now, so it is recreated
+# directly, exactly as it runs. Compose's own --dry-run answers, which changes nothing; its config --hash does not
+# match the container's label when the service has an env_file (Compose 2.40.3).
+compose_matches_running(){
+  local out="" args=() file old_ifs="$IFS" here="$PWD" missing=""
+  [ "${COMPOSE[*]}" = "docker compose" ] || return 0
+  docker compose --help 2>/dev/null | grep -- '--dry-run' >/dev/null || { log "compose check: no --dry-run in this Compose, not compared"; return 0; }
+  # Compose tells a change by a hash whose recipe differs between its versions (v1 and v2 always differ), so only the
+  # version that made the container can judge it: another one would ask to recreate an unchanged container.
+  local made_by current
+  made_by="$("$CTR" inspect -f '{{index .Config.Labels "com.docker.compose.version"}}' "$GW_ID" 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+' || true)"
+  current="$(docker compose version --short 2>/dev/null | sed 's/^v//' | grep -oE '^[0-9]+\.[0-9]+' || true)"
+  if [ -z "$made_by" ] || [ "$made_by" != "$current" ]; then log "compose check: made by Compose ${made_by:-unknown}, this is ${current:-unknown}, not compared"; return 0; fi
+  IFS=','; for file in $COMPOSE_ENVFILE; do if [ -f "$file" ]; then args+=(--env-file "$file"); fi; done
+  args+=(-p "$COMPOSE_PROJECT" --project-directory "$COMPOSE_WORKDIR")
+  for file in $COMPOSE_FILES; do args+=(-f "$file"); done; IFS="$old_ifs"
+  cd "$COMPOSE_WORKDIR" 2>/dev/null || true
+  out="$(timeout 60 docker compose "${args[@]}" --dry-run up -d --no-deps --no-build --pull never "$COMPOSE_SERVICE" 2>&1 </dev/null)" || { cd "$here" 2>/dev/null || true; log "compose check: the dry run failed, not compared"; log_block "$out"; return 0; }
+  cd "$here" 2>/dev/null || true
+  log "compose check: $(printf '%s\n' "$out" | grep -E 'Container' | tr -s ' ' | paste -sd ';' - | cut -c1-300)"
+  printf '%s\n' "$out" | grep -E 'Container .*Recreate' >/dev/null || return 0
+  log_block "$out"
+  # Compose 2.40 writes it as msg="The \"NAME\" variable is not set", older versions without the backslashes.
+  missing="$(printf '%s\n' "$out" | grep -oE 'The \\?"?[A-Za-z_][A-Za-z0-9_]*\\?"? variable is not set' | grep -oE '[A-Za-z_][A-Za-z0-9_]*\\?"? variable' | tr -d '"\\' | sed 's/ variable//' | sort -u | paste -sd ' ' - || true)"
+  COMPOSE_DRIFT="yes"
+  NOTES+=("The Compose files of '$COMPOSE_SERVICE' no longer match the running container${missing:+ (not set when the installer reads them: $missing)}: they changed after it started, or a value came from the environment of whoever started it. Going through Compose would change the gateway in those ways too, so the container is recreated directly, exactly as it runs now. When Compose recreates it from its files later, the protection is not in it: to keep it through Compose, first bring the gateway in line with its files with your usual Compose command, then run the installer again.")
+  return 1
+}
+
+# ------------------------------------------------------------------------------------- step: check the gateway
+
+check_gateway(){
+  case "$CONFIG_SOURCE" in
+    bucket)
+      write_manual_package
+      stop_for_manual_step "The gateway loads its configuration from a cloud storage bucket, which cannot include a local file." \
+        "The files and the steps are ready in $HOME_DIR/manual. Follow README.txt there, then run: install.sh test"
+      ;;
+  esac
+  if [ "$GW_KIND" = "swarm" ]; then
+    write_manual_package
+    stop_for_manual_step "The gateway runs as a Docker Swarm service, which this installer does not change by itself." \
+      "The files and the steps are ready in $HOME_DIR/manual. Follow README.txt there, then run: install.sh test"
+  fi
+  case "$GW_RUNTIME" in docker|podman) find_starting_unit ;; esac
+  if [ -n "$STARTED_BY" ]; then
+    local started_by="the systemd service $STARTED_BY${STARTED_BY_FILE:+ ($STARTED_BY_FILE)}"
+    if [ "$GW_KIND" = "compose" ]; then
+      # Compose from a unit reads the same project files, so the change made through Compose stays.
+      NOTES+=("The Compose project is started by $started_by. It reads the same project files, so the protection stays when the service starts it.")
+    elif [ "$COMMAND" = "install" ]; then
+      write_manual_package
+      stop_for_manual_step "The gateway container is started by $started_by, which would undo a change made to the container alone. Nothing was changed." \
+        "The files and the steps are ready in $HOME_DIR/manual. Put them into that service as README.txt there describes, then run: install.sh test"
+    fi
+    # check goes on: print_plan says what the installation will do instead of replacing the container.
+  fi
+
+  if [ -n "$CONFIG_PATH" ]; then
+    helper config-info "$CONFIG_PATH" </dev/null || fail E220 "Could not read the gateway's configuration." "$(r helper_error)" "Please send the support file to Radware."
+    if [ "$(r exists)" = "no" ] && [ "$CONFIG_PATH" = "$WRAPPER_PATH" ] && [ -f "$HOME_DIR/state.env" ]; then
+      info "The Radware files beside your config are gone; this run puts them back"
+      ALREADY_INSTALLED="yes"; FILES_LOST="yes"
+      CONFIG_PATH="$(. "$HOME_DIR/state.env"; printf '%s' "${ORIGINAL_CONFIG_PATH:-}")"
+      PERSIST_KIND="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_KIND:-}")"
+      PERSIST_PATH="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_PATH:-}")"
+      if [ -n "$CONFIG_PATH" ]; then
+        helper config-info "$CONFIG_PATH" </dev/null || fail E220 "Could not read the gateway's configuration." "$(r helper_error)" "Please send the support file to Radware."
+      fi
+    fi
+    if [ "$(r exists)" = "no" ]; then
+      fail E221 "The gateway says it uses $CONFIG_PATH, but that file does not exist inside it." "" "Please send the support file to Radware."
+    fi
+    if [ -n "$(r parse_error)" ]; then
+      fail E222 "The gateway's configuration could not be parsed." "$(r parse_error)" "Check $CONFIG_PATH, then run the installer again."
+    fi
+    if [ "$CONFIG_PATH" = "$WRAPPER_PATH" ]; then
+      ALREADY_INSTALLED="yes"
+      if [ -f "$HOME_DIR/state.env" ]; then
+        PERSIST_KIND="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_KIND:-}")"
+        PERSIST_PATH="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_PATH:-}")"
+      fi
+      local included; included="$(r includes)"
+      CONFIG_PATH="${included%%,*}"
+      ok "The gateway already runs with the Radware module; this run checks it and updates it if needed"
+      if [ -n "$CONFIG_PATH" ]; then
+        helper config-info "$CONFIG_PATH" </dev/null || fail E220 "Could not read the gateway's configuration." "$(r helper_error)" "Please send the support file to Radware."
+      fi
+    elif printf ',%s,' "$(r guardrails)" | grep -q ',radware-agentic,' && [ -f "$HOME_DIR/state.env" ] \
+         && [ "$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_KIND:-}")" = "infiles" ]; then
+      # Installed with --persist-in: the module is named in their own config, which the gateway loads directly.
+      ALREADY_INSTALLED="yes"; CONFIG_HAS_OWN_GUARDRAIL="yes"
+      PERSIST_KIND="infiles"; PERSIST_PATH="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_PATH:-}")"
+      [ -n "$PERSIST_IN_ARG" ] || PERSIST_IN_ARG="$PERSIST_PATH"
+      ok "The gateway already runs with the Radware module, from your own files; this run checks it and updates it if needed"
+    elif printf ',%s,' "$(r guardrails)" | grep -q ',radware-agentic,'; then
+      CONFIG_HAS_OWN_GUARDRAIL="yes"
+      ok "Configuration $CONFIG_PATH: $(r models) models; it already names the Radware module"
+    elif [ -n "$PERSIST_IN_ARG" ]; then
+      # --persist-in adds the guardrails block to this file: check_persist_in says where, or refuses (E253).
+      ok "Configuration $CONFIG_PATH: $(r models) models"
+    else
+      ok "Configuration $CONFIG_PATH: $(r models) models, your file stays untouched"
+    fi
+    local local_modules; local_modules="$(r local_python_modules)"
+    if [ -n "$local_modules" ]; then info "It uses local Python modules ($local_modules); they keep working, the new files sit beside it"; fi
+  else
+    ok "The gateway runs without a configuration file; one will be added for this module only"
+  fi
+
+  helper module-check < <(printf '%s' "$MODULE_B64") || true
+  if [ -z "$(r module_loaded)" ]; then
+    fail E211 "Could not run a check inside the gateway." "$(r helper_error)" "Check that the gateway is healthy, then run the installer again."
+  fi
+  if [ "$(r module_loaded)" != "yes" ]; then
+    fail E230 "The Radware module does not load in this gateway's Python (LiteLLM ${GW_VERSION:-unknown}, Python $(r python))." "$(r module_error)" "Nothing was changed. Please send the support file to Radware."
+  fi
+  ok "The Radware module loads in this gateway (LiteLLM ${GW_VERSION:-unknown})"
+
+  if [ "$GW_WORKERS" != "1" ]; then info "$GW_WORKERS worker processes: they share verdicts through a small file store"; fi
+  # PROMPT_SCOPE is "call" everywhere: Radware answers a prompt repeated in one ConversationID with "allowed", also
+  # after minutes, for another user and for another agent's key (measured 2026-11-05), and the module's memory of a
+  # verdict ends with a restart, an upgrade or after an hour. Tool checks stay grouped in the caller's session.
+
+  if [ -n "$GATEWAY_KEY_FILE" ]; then
+    [ -r "$GATEWAY_KEY_FILE" ] || fail E240 "Cannot read $GATEWAY_KEY_FILE." "" ""
+    GATEWAY_KEY="$(tr -d '\r\n' < "$GATEWAY_KEY_FILE")"; SECRETS+=("$GATEWAY_KEY")
+  fi
+  helper baseline "$GW_PORT" "$CONFIG_PATH" "$MODEL_CALLS" < <(printf '%s\n' "$GATEWAY_KEY") || true
+  case "$(r result)" in
+    ok) ;;
+    gateway_auth)
+      if ! tty_available || [ "$ASSUME_YES" = "yes" ]; then
+        fail E241 "The installer could not find a key to talk to the gateway." "It looked for LITELLM_MASTER_KEY and for master_key in the configuration; the gateway answered 401." "Run again with --gateway-key-file FILE, where FILE holds a LiteLLM key."
+      fi
+      say "  The gateway needs a key for the checks, and its master key could not be found."
+      ask_secret GATEWAY_KEY "LiteLLM key (hidden, used only for the checks, not stored)"
+      SECRETS+=("$GATEWAY_KEY")
+      helper baseline "$GW_PORT" "$CONFIG_PATH" "$MODEL_CALLS" < <(printf '%s\n' "$GATEWAY_KEY") || true
+      [ "$(r result)" = "ok" ] || [ "$(r result)" = "no_models" ] || fail E241 "That key did not work with the gateway either." "" "Run again with a valid LiteLLM key."
+      ;;
+    no_models) warn "The gateway lists no models yet, so the checks use a placeholder name" ;;
+    *)
+      fail E242 "The gateway does not answer on port $GW_PORT." "$(r helper_error)" "Check that the gateway is healthy, then run the installer again."
+      ;;
+  esac
+  BASELINE_MODEL="$(r model)"; BASELINE_BENIGN="$(r benign)"; [ -n "$BASELINE_BENIGN" ] || BASELINE_BENIGN="skipped"
+  case "$BASELINE_BENIGN" in
+    ok) ok "The gateway answers, and a normal model call works ($BASELINE_MODEL)" ;;
+    fail)
+      local errors; errors="$(for key in "${!R[@]}"; do case "$key" in benign_error_*) printf '%s ' "${R[$key]}" ;; esac; done)"
+      warn "The gateway answers, but a normal model call fails today, before any change: $(printf '%s' "$errors" | cut -c1-160). The installer cannot test tool calls until your model works; prompts can still be tested."
+      ;;
+    *) ok "The gateway answers (test calls to the model are turned off)" ;;
+  esac
+  report_routes
+  if [ -n "$(r routes_closed)" ]; then
+    # Closing a route that is in use would stop that traffic, so this is the customer's decision first.
+    if [ "$COMMAND" = "check" ] || [ "$ALREADY_INSTALLED" = "yes" ]; then
+      warn "Calls on $(r routes_closed) use the Google format. LiteLLM ${GW_VERSION:-of this version} runs no guardrail on that route, so the Radware module keeps it closed. Move to LiteLLM 1.90 or later before installing."
+    else
+      fail E231 "Traffic on this gateway uses the Google format ($(r routes_closed)), and LiteLLM ${GW_VERSION:-of this version} runs no guardrail on that route." "Radware cannot inspect those calls on this version, so the module would keep the route closed and those calls would be refused." "Upgrade the gateway to LiteLLM 1.90 or later, then run the installer again."
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------------- step: reach Radware
+
+target_ca_from_host(){
+  local file
+  for file in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+    if [ -r "$file" ]; then printf '%s' "$file"; return 0; fi
+  done
+  return 1
+}
+
+upload_ca(){ # file -> sets CA_IN_TARGET to a temporary copy inside the gateway
+  helper put-file radware-ca-test.pem < "$1" || return 1
+  CA_IN_TARGET="$(r path)"
+  [ -n "$CA_IN_TARGET" ]
+}
+
+proxy_candidates(){
+  local name value
+  for name in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+    value="${!name:-}"; [ -n "$value" ] && printf '%s\n' "$value"
+  done
+  if [ -r /etc/environment ]; then sed -nE 's/^(https?_proxy|HTTPS?_PROXY)="?([^"]+)"?$/\2/p' /etc/environment; fi
+  if [ -n "$CTR" ]; then "$CTR" info -f '{{.HTTPSProxy}}' 2>/dev/null | grep -E '^[a-z]+://' || true; fi
+}
+
+probe_network(){
+  helper net "$1" "$CA_IN_TARGET" < <(printf '%s\n' "$PROXY_URL") || true
+  NET_RESULT="$(r result)"
+}
+
+reach_radware(){
+  local endpoint="${ENDPOINT_ARG:-$NEW_ENDPOINT}" candidate
+  if [ -n "$CA_FILE_ARG" ]; then
+    [ -r "$CA_FILE_ARG" ] || fail E310 "Cannot read the CA file $CA_FILE_ARG." "" ""
+    upload_ca "$CA_FILE_ARG" || fail E311 "Could not place the CA file inside the gateway to test it." "" "Please send the support file to Radware."
+  fi
+  probe_network "$endpoint"
+  case "$NET_RESULT" in
+    dns|connect|timeout|proxy)
+      if [ -z "$PROXY_URL" ]; then
+        local candidates=() first_result="$NET_RESULT"
+        while IFS= read -r candidate; do
+          if [ -n "$candidate" ]; then candidates+=("$candidate"); fi
+        done < <(proxy_candidates | awk '!seen[$0]++')
+        for candidate in ${candidates[@]+"${candidates[@]}"}; do
+          info "Direct access failed ($first_result); trying the proxy this machine uses: $(redact_text "$candidate")"
+          PROXY_URL="$candidate"
+          probe_network "$endpoint"
+          case "$NET_RESULT" in ok|tls|proxy_auth) break ;; *) PROXY_URL="" ;; esac
+        done
+      fi
+      ;;
+  esac
+  if [ "$NET_RESULT" = "tls" ]; then
+    local bundle
+    if [ -z "$CA_IN_TARGET" ] && bundle="$(target_ca_from_host)"; then
+      info "The TLS certificate is not trusted inside the gateway; trying this machine's trusted certificates"
+      upload_ca "$bundle" || true
+      probe_network "$endpoint"
+      if [ "$NET_RESULT" = "ok" ]; then CA_FILE_ARG="$bundle"; else CA_IN_TARGET=""; fi
+    fi
+  fi
+  if [ "$NET_RESULT" != "ok" ] && tty_available && [ "$ASSUME_YES" != "yes" ]; then
+    case "$NET_RESULT" in
+      dns|connect|timeout|proxy)
+        say "  The gateway cannot reach $endpoint directly."
+        local entered=""
+        ask entered "Proxy URL for outgoing traffic, or Enter to stop" ""
+        if [ -n "$entered" ]; then PROXY_URL="$entered"; probe_network "$endpoint"; fi
+        ;;
+      tls)
+        say "  Something on the way re-signs TLS, and the gateway does not trust it (issuer: $(r tls_issuer))."
+        local entered=""
+        ask entered "Path to your organization's CA certificate file, or Enter to stop" ""
+        if [ -n "$entered" ] && [ -r "$entered" ]; then upload_ca "$entered" || true; CA_FILE_ARG="$entered"; probe_network "$endpoint"; fi
+        ;;
+    esac
+  fi
+  case "$NET_RESULT" in
+    ok)
+      local via="directly"; [ -n "$PROXY_URL" ] && via="through the proxy"
+      ok "The gateway reaches Radware $via ($endpoint)"
+      ;;
+    dns) fail E301 "The gateway cannot resolve $endpoint." "DNS inside the gateway does not know this name: $(r dns_error)" "Allow DNS for this name, or use --proxy URL if traffic must go through a proxy." ;;
+    connect|timeout) fail E302 "The gateway cannot connect to $endpoint on port 443." "$(r tcp_error) $(r http_error)" "Open outbound HTTPS from the gateway to this host, or use --proxy URL." ;;
+    tls) fail E303 "TLS to $endpoint is not trusted inside the gateway." "The certificate came from: $(r tls_issuer). A proxy that inspects TLS usually causes this. $(r http_error)" "Use --ca-file FILE with your organization's CA certificate, or exempt this host from inspection." ;;
+    proxy_auth) fail E304 "The proxy asks for a username and password." "$(r http_error)" "Use --proxy http://user:password@host:port." ;;
+    proxy) fail E305 "The proxy refused the connection to Radware." "$(r http_error)" "Allow this host on the proxy, or check --proxy." ;;
+    *) fail E306 "Could not reach Radware from the gateway." "$(r http_error) $(r helper_error)" "Please send the support file to Radware." ;;
+  esac
+  if [ -n "$PROXY_URL" ]; then SECRETS+=("$(printf '%s' "$PROXY_URL" | sed -nE 's#^[a-z]+://[^:]+:([^@]+)@.*#\1#p')"); fi
+  return 0
+}
+
+# The customer chooses what happens when Radware cannot answer (owner's rule, 2026-11-15): asked during a first
+# interactive install unless --fail-mode was given. A re-run keeps the choice in force and asks nothing; --fail-mode
+# changes it. --yes or no terminal: close.
+choose_fail_mode(){
+  [ "$FAIL_MODE_SET" = "yes" ] && return 0
+  local current="" choice=""
+  if [ -r "$HOME_DIR/key/settings.json" ]; then
+    current="$(sed -nE 's/.*"fail_mode": *"(open|close)".*/\1/p' "$HOME_DIR/key/settings.json" | head -n 1)"
+  fi
+  if [ -n "$current" ]; then FAIL_MODE="$current"; return 0; fi
+  if [ "$ASSUME_YES" = "yes" ] || ! tty_available; then return 0; fi
+  say ""
+  say "  If Radware cannot answer (an outage or a network problem), what should happen to a request?"
+  say "    1) Stop it, so nothing reaches the model or runs unchecked (recommended)"
+  say "    2) Let it through, and write a warning in the gateway log"
+  while :; do
+    ask choice "Choose 1 or 2" "1"
+    case "$choice" in
+      1) FAIL_MODE="close"; ok "If Radware cannot answer, requests are stopped"; break ;;
+      2) FAIL_MODE="open"; ok "If Radware cannot answer, requests go through, with a warning in the gateway log"; break ;;
+      *) say "  Please type 1 or 2." ;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------------------------------- step: the Radware key
+
+key_format_problem(){
+  local key="$1"
+  case "$key" in
+    '') printf 'It is empty.' ;;
+    *[[:space:]]*) printf 'It contains spaces.' ;;
+    sk-rdwr-*) [ "${#key}" -ge 24 ] || printf 'It is too short to be a Radware key.' ;;
+    *) printf 'Radware keys start with sk-rdwr-.' ;;
+  esac
+}
+
+# Tries the key on the endpoints; 0 and globals set when it works.
+try_key(){
+  local key="$1" endpoints=() endpoint result last=""
+  if [ -n "$ENDPOINT_ARG" ]; then endpoints=("$ENDPOINT_ARG"); else endpoints=("$NEW_ENDPOINT"); fi
+  KEY_RESULT=""; KEY_STATUS=""
+  for endpoint in "${endpoints[@]}"; do
+    helper verdict "$endpoint" "$CA_IN_TARGET" < <(printf '%s\n%s\n' "$key" "$PROXY_URL") || true
+    result="$(r result)"; last="$endpoint"
+    case "$result" in
+      ok)
+        ENDPOINT="$endpoint"; RADWARE_AGENT="$(r agent)"; KEY_CHECK_EVENT="$(r event_id)"; KEY_POLICY_BLOCKS="yes"
+        if [ "$(r benign_blocked)" = "True" ]; then
+          warn "Radware also blocked a harmless test prompt, so its policy for this agent is very strict. Check the agent's guardrails in the portal."
+        fi
+        return 0
+        ;;
+      not_blocked)
+        ENDPOINT="${ENDPOINT:-$endpoint}"; KEY_RESULT="not_blocked"
+        ;;
+      unauthorized)
+        if [ "$KEY_RESULT" != "not_blocked" ]; then KEY_RESULT="unauthorized"; KEY_STATUS="$(r http_status)"; fi
+        ;;
+      *)
+        if [ -z "$KEY_RESULT" ]; then KEY_RESULT="$result"; KEY_STATUS="$(r http_status)"; fi
+        ;;
+    esac
+  done
+  if [ -z "$ENDPOINT" ]; then ENDPOINT="$last"; fi
+  return 1
+}
+
+get_key(){
+  local attempts=0 problem
+  if [ -n "$KEY_FILE" ]; then
+    [ -r "$KEY_FILE" ] || fail E400 "Cannot read the key file $KEY_FILE." "" ""
+    RADWARE_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+  elif [ -n "${RADWARE_API_KEY:-}" ]; then
+    RADWARE_KEY="$RADWARE_API_KEY"
+  elif [ "$COMMAND" = "install" ] && [ -r "$HOME_DIR/key/agentic.key" ]; then
+    RADWARE_KEY="$(tr -d '\r\n' < "$HOME_DIR/key/agentic.key")"; KEY_REUSED="yes"
+  fi
+  while :; do
+    if [ -z "$RADWARE_KEY" ]; then
+      if ! tty_available; then
+        fail E401 "No Radware key was given and there is no terminal to ask for one." "" "Use --key-file FILE or set RADWARE_API_KEY."
+      fi
+      ask_secret RADWARE_KEY "Radware API key (sk-rdwr-..., input is hidden)"
+    fi
+    attempts=$((attempts + 1))
+    problem="$(key_format_problem "$RADWARE_KEY")"
+    if [ -z "$problem" ]; then
+      SECRETS+=("$RADWARE_KEY")
+      ENDPOINT=""
+      if try_key "$RADWARE_KEY"; then
+        local where=""; [ "$ENDPOINT" = "$NEW_ENDPOINT" ] || where=" on $ENDPOINT"
+        ok "The key works$where: agent ${RADWARE_AGENT:-unknown}, test prompt blocked, Event ID $KEY_CHECK_EVENT"
+        return 0
+      fi
+      case "$KEY_RESULT" in
+        unauthorized) problem="Radware does not accept this key (HTTP $KEY_STATUS)." ;;
+        not_blocked)
+          KEY_POLICY_BLOCKS="no"
+          if [ "$ALLOW_NO_BLOCK" = "yes" ]; then
+            warn "Radware accepted the key but did not block the test prompt. Protection will not block until the agent's guardrails are enabled."
+            return 0
+          fi
+          say "  Radware accepted the key, but did not block the test prompt (a card number plus a prompt injection)."
+          say "  In the portal, open AI Guardrails for this agent and enable Prompt Injection and PII."
+          if tty_available && [ "$ASSUME_YES" != "yes" ] && confirm "Install anyway? It will not block anything until those guardrails are on"; then
+            warn "Installed with a policy that did not block the test prompt"
+            return 0
+          fi
+          fail E412 "Radware accepted the key, but its policy did not block the test prompt." \
+            "The agent's guardrail template likely has Prompt Injection and PII disabled, or is set to report only." \
+            "Enable them in the portal (AI Guardrails), then run the installer again. Use --allow-no-block to install anyway."
+          ;;
+        http_error) fail E413 "Radware answered the key check with HTTP $KEY_STATUS several times." "This is usually a passing problem on the service side." "Wait a few minutes and run the installer again." ;;
+        bad_response) fail E414 "Radware's answer to the key check could not be understood." "" "Please send the support file to Radware." ;;
+        tls|dns|connect|timeout|proxy|proxy_auth|other) fail E415 "The key check could not reach Radware: $KEY_RESULT." "$(r error)" "Run: install.sh check" ;;
+        *) fail E416 "The key check gave an unexpected result: ${KEY_RESULT:-none}." "$(r helper_error)" "Please send the support file to Radware." ;;
+      esac
+    fi
+    if [ "$KEY_REUSED" = "yes" ] && tty_available && [ "$ASSUME_YES" != "yes" ]; then
+      say "  The stored key no longer works. $problem"
+      KEY_REUSED="no"; RADWARE_KEY=""; attempts=0
+      continue
+    fi
+    if [ -n "$KEY_FILE" ] || [ -n "${RADWARE_API_KEY:-}" ] || ! tty_available || [ "$attempts" -ge 3 ]; then
+      fail E411 "The Radware key was not accepted. $problem" "" "Copy the key again from the portal: Agentic, then your agent. A key is shown only once when the agent is created; if it is lost, create a new one."
+    fi
+    say "  That key did not work. $problem Please try again."
+    RADWARE_KEY=""
+  done
+}
+
+# ------------------------------------------------------------------------------------- files we add
+
+write_runtime_files(){
+  local runtime="$HOME_DIR/runtime" key_dir="$HOME_DIR/key"
+  mkdir -p "$runtime" "$key_dir" "$HOME_DIR/backups"
+  chmod 755 "$HOME_DIR" "$runtime"
+  printf '%s' "$MODULE_B64" | base64 -d > "$runtime/$MODULE_NAME"
+  chmod 644 "$runtime/$MODULE_NAME"
+  {
+    printf '# Managed by the Radware Agentic AI Protection installer. Do not edit: run install.sh again.\n'
+    printf '# Your own configuration is included from the file named below, unchanged.\n'
+    if [ -n "$CONFIG_PATH" ]; then printf 'include:\n  - %s\n' "$CONFIG_PATH"; fi
+    # A config that already names the module (installed with --persist-in) must not get it a second time.
+    if [ "$CONFIG_HAS_OWN_GUARDRAIL" != "yes" ]; then
+      printf 'guardrails:\n  - guardrail_name: radware-agentic\n    litellm_params:\n'
+      printf '      guardrail: radware_agentic_guardrail.RadwareAgenticGuardrail\n'
+      printf '      mode: [pre_call, post_call]\n      default_on: true\n'
+    fi
+  } > "$runtime/$WRAPPER_NAME"
+  chmod 644 "$runtime/$WRAPPER_NAME"
+
+  local key_in_target="$KEY_DIR_IN_TARGET" settings_host="$key_dir/settings.json"
+  if [ "$GW_KIND" = "systemd" ] || [ "$GW_KIND" = "process" ]; then key_in_target="$key_dir"; settings_host="$runtime/$SETTINGS_NAME"; fi
+  local ca_target=""
+  if [ -n "$CA_FILE_ARG" ]; then
+    cp "$CA_FILE_ARG" "$key_dir/ca.pem"; chmod 644 "$key_dir/ca.pem"
+    ca_target="$key_in_target/ca.pem"
+  fi
+  local diagnostics="$DIAGNOSTICS_IN_TARGET"
+  if [ "$TMP_WRITABLE" != "yes" ]; then diagnostics=""; fi
+  {
+    printf '{\n'
+    printf '  "api_key_file": %s,\n' "$(json_str "$key_in_target/agentic.key")"
+    printf '  "api_base": %s,\n' "$(json_str "$ENDPOINT")"
+    printf '  "fail_mode": %s,\n  "on_block": %s,\n' "$(json_str "$FAIL_MODE")" "$(json_str "$ON_BLOCK")"
+    printf '  "diagnostics_file": %s,\n' "$(json_str "$diagnostics")"
+    printf '  "proxy_url": %s,\n  "ca_file": %s,\n' "$(json_str "$PROXY_URL")" "$(json_str "$ca_target")"
+    printf '  "prompt_conversation_scope": %s\n}\n' "$(json_str "$PROMPT_SCOPE")"
+  } > "$settings_host"
+  chmod 600 "$settings_host"
+  if [ "$TARGET_UID" != "0" ] && [ -n "$TARGET_UID" ]; then chown "$TARGET_UID" "$settings_host" 2>/dev/null || true; fi
+
+  ( umask 077; printf '%s' "$RADWARE_KEY" > "$key_dir/agentic.key.new" )
+  mv "$key_dir/agentic.key.new" "$key_dir/agentic.key"
+  chmod 400 "$key_dir/agentic.key"
+  if [ "$TARGET_UID" != "0" ] && [ -n "$TARGET_UID" ]; then
+    chown -R "$TARGET_UID" "$key_dir" 2>/dev/null || warn "Could not hand the key to user $TARGET_UID; the gateway may not be able to read it"
+    chmod 500 "$key_dir"
+  else
+    chmod 700 "$key_dir"
+  fi
+  if [ -f "$SELF" ] && [ "$SELF" != "$HOME_DIR/install.sh" ]; then cp "$SELF" "$HOME_DIR/install.sh" 2>/dev/null || true; chmod 700 "$HOME_DIR/install.sh" 2>/dev/null || true; fi
+}
+
+selinux_mount_option(){
+  if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then printf 'ro,z'; else printf 'ro'; fi
+}
+
+# The mounts every container shape needs, as a JSON list of strings.
+mounts_json(){
+  local opt; opt="$(selinux_mount_option)"
+  local items=("$HOME_DIR/key:$KEY_DIR_IN_TARGET:$opt")
+  if [ "$DROP_IN" = "no" ]; then
+    items+=("$HOME_DIR/runtime/$MODULE_NAME:$CFG_DIR/$MODULE_NAME:$opt" "$HOME_DIR/runtime/$WRAPPER_NAME:$CFG_DIR/$WRAPPER_NAME:$opt")
+  fi
+  local out="[" item sep=""
+  for item in "${items[@]}"; do out+="$sep$(json_str "$item")"; sep=","; done
+  printf '%s]' "$out"
+}
+
+# With a shared config folder the files simply sit next to the config.
+place_drop_in_files(){
+  [ "$DROP_IN" = "yes" ] || return 0
+  cp "$HOME_DIR/runtime/$MODULE_NAME" "$CFG_DIR_HOST/$MODULE_NAME"
+  cp "$HOME_DIR/runtime/$WRAPPER_NAME" "$CFG_DIR_HOST/$WRAPPER_NAME"
+  if [ "$GW_KIND" = "systemd" ] || [ "$GW_KIND" = "process" ]; then cp -p "$HOME_DIR/runtime/$SETTINGS_NAME" "$CFG_DIR_HOST/$SETTINGS_NAME"; fi
+  chmod 644 "$CFG_DIR_HOST/$MODULE_NAME" "$CFG_DIR_HOST/$WRAPPER_NAME"
+}
+
+remove_drop_in_files(){
+  [ "$DROP_IN" = "yes" ] || return 0
+  rm -f "$CFG_DIR_HOST/$MODULE_NAME" "$CFG_DIR_HOST/$WRAPPER_NAME" "$CFG_DIR_HOST/$SETTINGS_NAME"
+  # Python leaves a compiled copy beside a module when the folder is writable.
+  rm -f "$CFG_DIR_HOST/__pycache__/${MODULE_NAME%.py}."*.pyc
+  rmdir "$CFG_DIR_HOST/__pycache__" 2>/dev/null || true
+}
+
+# ------------------------------------------------------------------------------------- waiting and proving
+
+wait_for_gateway(){ # seconds label
+  local deadline=$((SECONDS + $1)) state
+  while [ $SECONDS -lt "$deadline" ]; do
+    case "$GW_RUNTIME" in
+      docker|podman)
+        state="$("$CTR" inspect -f '{{.State.Status}}' "$TARGET_ID" 2>/dev/null || printf gone)"
+        case "$state" in exited|dead|gone) log "gateway state=$state during ${2:-wait}"; return 2 ;; esac
+        ;;
+    esac
+    if helper alive "$GW_PORT" </dev/null && [ "$(r alive)" = "yes" ]; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+
+# Why it did not start, in words. Reads the last log lines of whatever was started.
+explain_start_failure(){ # log text
+  local text="$1"
+  case "$text" in
+    *"Could not import RadwareAgenticGuardrail"*|*"radware_agentic_guardrail"*Error*) printf 'LiteLLM could not load the Radware module.' ;;
+    *"Included file not found"*) printf 'LiteLLM could not find the included configuration file.' ;;
+    *"address already in use"*|*"Address already in use"*) printf 'The port is already in use.' ;;
+    *"Read-only file system"*) printf 'A file system the gateway writes to is read-only.' ;;
+    *"Permission denied"*) printf 'The gateway was denied access to a file (permissions or SELinux).' ;;
+    *"prisma"*|*"database"*Error*) printf 'The gateway could not reach or set up its database.' ;;
+    *) printf 'See the gateway log lines in the support file.' ;;
+  esac
+}
+
+# Sends the proving requests; fills TEST_* and returns non-zero with the failing check named.
+TEST_FAILURE=""
+prove_gateway(){ # label
+  local label="$1" expect_block="yes" tool_required="no"
+  [ "$KEY_POLICY_BLOCKS" = "yes" ] || expect_block="no"
+  TEST_FAILURE=""; TEST_TODO=""
+  helper gateway-test "$GW_PORT" "${CONFIG_PATH:-$WRAPPER_PATH}" "$BASELINE_MODEL" "$MODEL_CALLS" "$DIAG_PATH" "$expect_block" < <(printf '%s\n' "$GATEWAY_KEY") || true
+  if [ -n "$(r helper_error)" ]; then TEST_FAILURE="the test itself failed: $(r helper_error)"; return 1; fi
+  if [ "$expect_block" = "yes" ]; then
+    if [ "$(r chat_blocked)" != "yes" ] && [ -n "$(r chat_unavailable)" ]; then
+      TEST_FAILURE="Radware did not answer during this check ($(r chat_unavailable)), so the module stopped the test prompt, as fail mode close requires. The protection could not be proven at this moment."
+      TEST_TODO="This is on Radware's side. Wait a few minutes, then run the installer again."
+      return 1
+    fi
+    if [ "$(r chat_blocked)" != "yes" ]; then TEST_FAILURE="a test prompt went through without being blocked (HTTP $(r chat_status))"; return 1; fi
+    if [ "$(r stream_blocked)" != "yes" ]; then TEST_FAILURE="a streamed test prompt was not blocked (HTTP $(r stream_status)) $(r stream_error)"; return 1; fi
+    case "$(r responses_blocked)" in
+      yes|unsupported) ;;
+      *) TEST_FAILURE="a test prompt through the Responses API was not blocked (HTTP $(r responses_status))"; return 1 ;;
+    esac
+    local route
+    for route in "messages|the Anthropic format (/v1/messages)" "google|the Google format (generateContent)" "google_stream|the Google format, streamed"; do
+      case "$(r "${route%%|*}_blocked")" in
+        yes|unsupported) ;;
+        *) TEST_FAILURE="a test prompt through ${route#*|} was not blocked (HTTP $(r "${route%%|*}_status"))"; return 1 ;;
+      esac
+    done
+    TEST_EVENT_IDS="$(r chat_event_id) $(r stream_event_id)"
+  fi
+  case "$(r websocket_status)" in
+    *101*) TEST_FAILURE="the Responses WebSocket mode is still offered, and LiteLLM does not apply guardrails there"; return 1 ;;
+  esac
+  if [ "$MODEL_CALLS" = "yes" ] && [ "$BASELINE_BENIGN" = "ok" ]; then
+    if [ "$(r benign_ok)" != "yes" ]; then TEST_FAILURE="a normal model call worked before the change and fails now (HTTP $(r benign_status)): $(r benign_error)"; return 1; fi
+    if [ "$(r tool_call_returned)" = "yes" ] && [ "$(r tool_stage_seen)" = "no" ]; then
+      TEST_FAILURE="the model asked for a tool and the Radware tool check did not run"; return 1
+    fi
+  fi
+  return 0
+}
+
+report_proof(){
+  if [ "$KEY_POLICY_BLOCKS" = "yes" ]; then
+    ok "Test prompts are blocked: chat, streamed$( [ "$(r responses_blocked)" = "yes" ] && printf ', Responses API')$( [ "$(r messages_blocked)" = "yes" ] && printf ', Anthropic format')$( [ "$(r google_blocked)" = "yes" ] && printf ', Google format')"
+  fi
+  case "$(r websocket_status)" in
+    *101*) ;;
+    *) ok "Responses WebSocket mode is off (LiteLLM does not apply guardrails there)" ;;
+  esac
+  if [ "$MODEL_CALLS" = "yes" ] && [ "$BASELINE_BENIGN" = "ok" ]; then
+    ok "A normal model call still works"
+    case "$(r tool_stage_seen)" in
+      yes) ok "A tool call the model asked for was checked by Radware before reaching the caller" ;;
+      unknown) info "The tool check could not be confirmed here: this gateway has no writable /tmp" ;;
+      *) if [ "$(r tool_call_returned)" != "yes" ]; then info "This model did not return a test tool call, so the tool check was not exercised (HTTP $(r tool_status))"; fi ;;
+    esac
+  elif [ "$BASELINE_BENIGN" = "fail" ]; then
+    info "Tool calls were not tested because your model does not answer today"
+  fi
+}
+
+# ------------------------------------------------------------------------------------- the temporary copy
+
+CANARY_NAME=""
+cleanup_canary(){
+  if [ -n "$CANARY_NAME" ] && [ -n "$CTR" ]; then
+    "$CTR" rm -f "$CANARY_NAME" >/dev/null 2>&1 || true
+    CANARY_NAME=""
+  fi
+  TARGET_ID="${GW_ID:-}"
+}
+
+options_json(){ # name canary port
+  local out="{"
+  out+="\"wrapper_path\":$(json_str "$WRAPPER_PATH"),\"where\":$(json_str "$CONFIG_WHERE"),\"mounts\":$(mounts_json),\"env_file\":$(json_str "$LOG_DIR/.run-env")"
+  [ -n "${1:-}" ] && out+=",\"name\":$(json_str "$1")"
+  [ "${2:-}" = "yes" ] && out+=",\"canary\":true"
+  [ -n "${3:-}" ] && out+=",\"port\":$(json_str "$3")"
+  printf '%s}' "$out"
+}
+
+decode_args(){ # base64 of NUL-separated args -> fills DECODED_ARGS
+  DECODED_ARGS=()
+  local item
+  while IFS= read -r -d '' item; do DECODED_ARGS+=("$item"); done < <(printf '%s' "$1" | base64 -d; printf '\0')
+}
+
+# After a run-args helper call: the private env file, for the moment docker run needs it.
+write_run_env(){ ( umask 077; r env_file | base64 -d > "$LOG_DIR/.run-env" ); }
+remove_run_env(){ rm -f "$LOG_DIR/.run-env"; }
+
+run_canary(){
+  case "$GW_RUNTIME" in docker|podman) ;; *) return 0 ;; esac
+  local name="$GW_NAME-radware-canary" port="" network_mode
+  network_mode="$("$CTR" inspect -f '{{.HostConfig.NetworkMode}}' "$GW_ID")"
+  if [ "$network_mode" = "host" ]; then port="$((GW_PORT + 1731))"; fi
+  "$CTR" rm -f "$name" >/dev/null 2>&1 || true
+  helper run-args "$(options_json "$name" yes "$port")" < <("$CTR" inspect "$GW_ID") || fail E510 "Could not prepare the temporary copy." "$(r helper_error)" "Please send the support file to Radware."
+  decode_args "$(r run_args)"
+  write_run_env
+  CANARY_NAME="$name"
+  local started=0
+  run_masked "$CTR" "${DECODED_ARGS[@]}" || started=$?
+  remove_run_env
+  if [ "$started" != 0 ]; then
+    fail E511 "The temporary copy of the gateway could not be started." "$(run_why)" "Nothing was changed on your gateway. Please send the support file to Radware."
+  fi
+  TARGET_ID="$name"
+  local saved_port="$GW_PORT" rc=0
+  [ -n "$port" ] && GW_PORT="$port"
+  wait_for_gateway "$START_TIMEOUT" canary || rc=$?
+  if [ "$rc" != 0 ]; then
+    local text; text="$("$CTR" logs --tail 80 "$name" 2>&1 || true)"
+    log_block "$text"
+    GW_PORT="$saved_port"
+    fail E512 "The temporary copy of the gateway did not start with the Radware module." "$(explain_start_failure "$text")" "Nothing was changed on your gateway. Please send the support file to Radware."
+  fi
+  if ! prove_gateway canary; then
+    local text; text="$("$CTR" logs --tail 80 "$name" 2>&1 || true)"
+    log_block "$text"
+    GW_PORT="$saved_port"
+    fail E513 "The temporary copy started, but the protection did not work on it." "$TEST_FAILURE" "${TEST_TODO:-Nothing was changed on your gateway. Please send the support file to Radware.}"
+  fi
+  GW_PORT="$saved_port"
+  ok "A temporary copy of your gateway started with the module and passed every check"
+  report_proof
+  cleanup_canary
+}
+
+# ------------------------------------------------------------------------------------- applying the change
+
+backup_now(){
+  BACKUP_DIR="$HOME_DIR/backups/$RUN_ID"
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  # For reference only, and without values: undoing the change never needs a stored copy of your secrets.
+  case "$GW_RUNTIME" in
+    docker|podman) "$CTR" inspect "$GW_ID" | redact_inspect > "$BACKUP_DIR/container-inspect.json" ;;
+    k8s) "${KUBECTL[@]}" -n "$K8S_NS" get "$K8S_RESOURCE" -o json | redact_stream > "$BACKUP_DIR/k8s-resource.json" ;;
+  esac
+  # Also when the gateway no longer runs the protection (a deploy with explicit -f files dropped it): a failed repair
+  # must give back that installation, whose files a Compose .env may still name, not remove it.
+  if [ "$ALREADY_INSTALLED" = "yes" ] || [ "$HAD_STATE" = "yes" ]; then
+    mkdir -p "$BACKUP_DIR/previous"
+    cp -a "$HOME_DIR/runtime" "$HOME_DIR/key" "$BACKUP_DIR/previous/" 2>/dev/null || true
+    if [ -f "$HOME_DIR/state.env" ]; then cp -a "$HOME_DIR/state.env" "$BACKUP_DIR/previous/state.env"; fi
+  fi
+  log "backup in $BACKUP_DIR"
+}
+
+write_state(){ # status
+  local file="$HOME_DIR/state.env"
+  {
+    printf 'STATUS=%q\nINSTALLER_VERSION=%q\nINSTALLED_AT=%q\n' "$1" "$INSTALLER_VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local name
+    for name in GW_RUNTIME GW_KIND GW_NAME CTR GW_PY GW_PORT GW_PID CONFIG_WHERE CONFIG_SOURCE CFG_DIR CFG_DIR_HOST WRAPPER_PATH DROP_IN \
+                COMPOSE_PROJECT COMPOSE_SERVICE COMPOSE_WORKDIR COMPOSE_FILES COMPOSE_ENVFILE PERSIST_KIND PERSIST_PATH PERSIST_IN_FILE CONFIG_HOST \
+                SYSTEMD_UNIT K8S_NS K8S_RESOURCE K8S_CONTAINER K8S_HELM ENDPOINT PROXY_URL RADWARE_AGENT BACKUP_DIR ORIGINAL_RESTART PROMPT_SCOPE DIAG_PATH CA_FILE_ARG; do
+      printf '%s=%q\n' "$name" "${!name:-}"
+    done
+    printf 'ORIGINAL_CONFIG_PATH=%q\n' "$CONFIG_PATH"
+    printf 'KUBECTL_CMD=%q\n' "${KUBECTL[*]:-}"
+  } > "$file"
+  chmod 600 "$file"
+}
+
+fail_interrupted_run(){ # code
+  local self="install.sh" home_opt=""
+  [ -f "$HOME_DIR/install.sh" ] && self="$HOME_DIR/install.sh"
+  [ "$HOME_DIR" != "/opt/radware-litellm" ] && home_opt=" --home $HOME_DIR"
+  ROLLBACK_RESULT="as that earlier run left it. The command below puts it back."
+  fail "$1" "An earlier run of the installer stopped while it was changing the gateway, and could not put it back (the machine restarted, or the run was killed)." \
+    "" "Put the gateway back as it was before the installation:  sudo bash $self uninstall$home_opt
+Then run the installer again."
+}
+
+load_state(){
+  if [ ! -f "$HOME_DIR/state.env" ]; then
+    local todo="Run: sudo bash install.sh"
+    [ "$COMMAND" = "uninstall" ] && todo="Nothing to undo here. If the installation used --home, give the same --home to uninstall."
+    fail E600 "The protection is not installed here (no $HOME_DIR/state.env)." "" "$todo"
+  fi
+  local ORIGINAL_CONFIG_PATH="" KUBECTL_CMD="" STATUS=""
+  # shellcheck disable=SC1090,SC1091
+  . "$HOME_DIR/state.env"
+  CONFIG_PATH="$ORIGINAL_CONFIG_PATH"; STATE_STATUS="$STATUS"
+  read -r -a KUBECTL <<<"${KUBECTL_CMD:-}"
+  CURRENT_STEP="reading the installed state"
+  # A run that was killed while it changed the gateway (the machine restarted, kill -9) had no chance to restore it.
+  if [ "$STATE_STATUS" = "applying" ] && [ "$COMMAND" != "uninstall" ]; then fail_interrupted_run E603; fi
+  case "$GW_RUNTIME" in
+    docker|podman)
+      GW_ID="$("$CTR" inspect -f '{{.Id}}' "$GW_NAME" 2>/dev/null | cut -c1-12 || true)"
+      if [ "$STATE_STATUS" = "applying" ] && [ "$GW_KIND" = "run" ] && "$CTR" inspect "$GW_NAME-radware-old" >/dev/null 2>&1; then
+        # Killed while replacing the container: the original one still waits under its temporary name.
+        INTERRUPTED_RUN="yes"
+      elif [ -z "$GW_ID" ] && [ "$GW_KIND" = "compose" ] && [ "$COMMAND" = "uninstall" ]; then
+        # Compose was stopped half way through a recreate: the container may carry a temporary name, or be gone.
+        # Compose puts the service back from its files either way.
+        GW_ID="$("$CTR" ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$COMPOSE_SERVICE" 2>/dev/null | head -1 | cut -c1-12)"
+        [ -n "$GW_ID" ] || GW_ID="none"
+      fi
+      TARGET_ID="$GW_ID"
+      [ -n "$GW_ID" ] || [ "$INTERRUPTED_RUN" = "yes" ] || fail E601 "The gateway container '$GW_NAME' is gone." "" "Start your gateway, or run the installer again."
+      ;;
+    process)
+      GW_PID=""
+      if [ -n "$SYSTEMD_UNIT" ]; then GW_PID="$(systemctl show -p MainPID --value "$SYSTEMD_UNIT" 2>/dev/null || true)"; fi
+      if [ -z "$GW_PID" ] || [ "$GW_PID" = "0" ]; then GW_PID="$(pgrep -f "[l]itellm.*$WRAPPER_NAME" | head -1 || true)"; fi
+      if [ -z "$GW_PID" ]; then GW_PID="$(pgrep -f '[b]in/litellm' | head -1 || true)"; fi
+      [ -n "$GW_PID" ] || fail E602 "The gateway process is not running." "" "Start your gateway, then run this again."
+      ;;
+  esac
+  load_known_secrets
+}
+
+recreate_with_rollback_docker_run(){
+  local name="$GW_NAME" old="$GW_NAME-radware-old"
+  helper run-args "$(options_json "" no "")" < <("$CTR" inspect "$GW_ID") || fail E520 "Could not work out how to recreate the gateway container." "$(r helper_error)" "Nothing was changed. Please send the support file to Radware."
+  decode_args "$(r run_args)"
+  local args=("${DECODED_ARGS[@]}") extra_networks; extra_networks="$(r extra_networks)"
+  write_run_env
+  ORIGINAL_INSPECT="$("$CTR" inspect "$GW_ID" | tr -d '\n')"
+
+  say "  Replacing the gateway container (it is down for as long as LiteLLM takes to start)..."
+  local restart="${ORIGINAL_RESTART:-no}"
+  [ "$restart" = "" ] && restart="no"
+  add_rollback "restore_docker_run $(printf '%q %q %q' "$name" "$old" "$restart")"
+  run "$CTR" update --restart=no "$GW_ID" || true
+  run "$CTR" stop -t 30 "$GW_ID" || fail E521 "Could not stop the gateway container." "$RUN_OUT" "Please send the support file to Radware."
+  run "$CTR" rename "$name" "$old" || fail E522 "Could not rename the old container." "$RUN_OUT" "Please send the support file to Radware."
+  local created=0
+  run_masked "$CTR" "${args[@]}" || created=$?
+  remove_run_env
+  if [ "$created" != 0 ]; then
+    fail E523 "The new gateway container could not be created." "$(run_why)" "Please send the support file to Radware."
+  fi
+  local network
+  for network in $extra_networks; do run "$CTR" network connect "$network" "$name" || true; done
+  GW_ID="$("$CTR" inspect -f '{{.Id}}' "$name" | cut -c1-12)"; TARGET_ID="$GW_ID"
+}
+
+# Stopped before the rename (Ctrl+C while the container stops), the container under its own name is still the original:
+# it is started again, never removed.
+restore_docker_run(){ # name old restart
+  local name="$1" old="$2" restart="$3"
+  if "$CTR" inspect "$old" >/dev/null 2>&1; then
+    "$CTR" rm -f "$name" 2>/dev/null || true
+    "$CTR" rename "$old" "$name"
+  fi
+  "$CTR" update --restart="$restart" "$name" 2>/dev/null || true
+  "$CTR" start "$name"
+  GW_ID="$("$CTR" inspect -f '{{.Id}}' "$name" | cut -c1-12)"; TARGET_ID="$GW_ID"
+}
+
+finish_docker_run(){
+  local old="$GW_NAME-radware-old"
+  helper compare-inspect < <(printf '%s\n' "$ORIGINAL_INSPECT"; "$CTR" inspect "$GW_ID" | tr -d '\n'; printf '\n') || true
+  ORIGINAL_INSPECT=""
+  if [ -n "$(r unexpected_change)" ]; then
+    warn "The new container differs from the old one: $(r unexpected_change)"
+  else
+    ok "The new container matches the old one, apart from the added files"
+  fi
+  "$CTR" rm -f "$old" >/dev/null 2>&1 || true
+}
+
+is_our_compose_file(){
+  case "$1" in "$HOME_DIR"/*) return 0 ;; esac
+  sed -n 1p "$1" 2>/dev/null | grep -q 'Radware Agentic AI Protection installer'
+}
+
+compose_base_args(){
+  COMPOSE_ARGS=()
+  local file old_ifs="$IFS"
+  IFS=','; for file in $COMPOSE_ENVFILE; do
+    if [ -f "$file" ]; then COMPOSE_ARGS+=(--env-file "$file"); fi
+  done
+  COMPOSE_ARGS+=(-p "$COMPOSE_PROJECT")
+  # podman-compose has no --project-directory (1.6.0): compose_up then runs from the project folder itself.
+  if "${COMPOSE[@]}" --help 2>/dev/null | grep -- '--project-directory' >/dev/null; then COMPOSE_ARGS+=(--project-directory "$COMPOSE_WORKDIR"); fi
+  for file in $COMPOSE_FILES; do
+    if ! is_our_compose_file "$file"; then COMPOSE_ARGS+=(-f "$file"); fi
+  done; IFS="$old_ifs"
+}
+
+compose_up(){ # extra -f file or empty
+  compose_base_args
+  local extra=() up=(up -d --no-deps --no-build)
+  if [ -n "${1:-}" ]; then extra=(-f "$1"); fi
+  # Docker Compose v2 takes a policy (--pull never); podman-compose's --pull is a plain flag that would pull.
+  if "${COMPOSE[@]}" up --help 2>/dev/null | grep -- '"never"' >/dev/null; then up+=(--pull never); fi
+  if [ "${GW_REPLICAS:-1}" -gt 1 ] 2>/dev/null; then up+=(--scale "$COMPOSE_SERVICE=$GW_REPLICAS"); fi
+  if [ "$FORCE_RECREATE" = "yes" ]; then up+=(--force-recreate); fi
+  local here="$PWD" rc=0
+  cd "$COMPOSE_WORKDIR" 2>/dev/null || true
+  run "${COMPOSE[@]}" "${COMPOSE_ARGS[@]}" ${extra[@]+"${extra[@]}"} "${up[@]}" "$COMPOSE_SERVICE" || rc=$?
+  cd "$here" 2>/dev/null || true
+  return "$rc"
+}
+
+# So a later plain `docker compose up` keeps the module, without changing the customer's files.
+persist_compose(){
+  local override="$HOME_DIR/runtime/compose-override.yaml" base count=0 file old_ifs="$IFS" first=""
+  IFS=','; for file in $COMPOSE_FILES; do
+    if is_our_compose_file "$file"; then continue; fi
+    count=$((count + 1))
+    if [ -z "$first" ]; then first="$file"; fi
+  done; IFS="$old_ifs"
+  base="$(basename "$first")"
+  local name=""
+  case "$base" in
+    docker-compose.yml) name="docker-compose.override.yml" ;;
+    docker-compose.yaml) name="docker-compose.override.yaml" ;;
+    compose.yml) name="compose.override.yml" ;;
+    compose.yaml) name="compose.override.yaml" ;;
+  esac
+  if [ "$count" = 1 ] && [ -n "$name" ] && { [ ! -e "$(dirname "$first")/$name" ] || is_our_compose_file "$(dirname "$first")/$name"; }; then
+    PERSIST_KIND="override"; PERSIST_PATH="$(dirname "$first")/$name"
+    # Removed on failure only when this run made it: one an earlier installation left belongs to that installation.
+    if [ ! -e "$PERSIST_PATH" ]; then add_rollback "rm -f $(printf '%q' "$PERSIST_PATH")"; fi
+    { printf '# Managed by the Radware Agentic AI Protection installer. Removed by: install.sh uninstall\n'; cat "$override"; } > "$PERSIST_PATH"
+    return 0
+  fi
+  if [ -f "$COMPOSE_WORKDIR/.env" ] && grep -q '^# radware-litellm-installer:' "$COMPOSE_WORKDIR/.env"; then
+    PERSIST_KIND="envfile"; PERSIST_PATH="$COMPOSE_WORKDIR/.env"
+    return 0
+  fi
+  PERSIST_KIND="envfile"; PERSIST_PATH="$COMPOSE_WORKDIR/.env"
+  [ -f "$PERSIST_PATH" ] && cp -p "$PERSIST_PATH" "$BACKUP_DIR/compose-env.bak"
+  local list="" sep="" separator=":"
+  IFS=','; for file in $COMPOSE_FILES; do
+    if is_our_compose_file "$file"; then continue; fi
+    list+="$sep$file"; sep="$separator"
+  done; IFS="$old_ifs"
+  list+="$separator$override"
+  add_rollback "restore_env_file"
+  if [ -f "$PERSIST_PATH" ]; then sed -i -E 's/^(COMPOSE_FILE=.*)$/#radware-original# \1/' "$PERSIST_PATH"; fi
+  printf '# radware-litellm-installer: keeps the Radware module on docker compose up\nCOMPOSE_FILE=%s\n' "$list" >> "$PERSIST_PATH"
+  NOTES+=("If you run Compose with explicit -f files, add -f $override as well, or the gateway returns to your original config and is no longer protected. It keeps running either way. When your deploys always run Compose with their own list of files, install with --persist-in FILE instead, naming the file of that list your deploys keep.")
+}
+
+# Found by the marker in the files, so a lost or older state file cannot leave anything behind.
+remove_compose_persistence(){
+  local file old_ifs="$IFS" name
+  IFS=','; for file in $COMPOSE_FILES; do
+    IFS="$old_ifs"
+    for name in docker-compose.override.yml docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+      if [ -f "$(dirname "$file")/$name" ] && is_our_compose_file "$(dirname "$file")/$name"; then rm -f "$(dirname "$file")/$name"; fi
+    done
+    IFS=','
+  done; IFS="$old_ifs"
+  if [ -f "$COMPOSE_WORKDIR/.env" ] && grep -q '^# radware-litellm-installer:' "$COMPOSE_WORKDIR/.env"; then
+    PERSIST_PATH="$COMPOSE_WORKDIR/.env"; restore_env_file
+  fi
+}
+
+restore_env_file(){
+  [ -f "$PERSIST_PATH" ] || return 0
+  sed -i -e '/^# radware-litellm-installer:/d' -e '/^COMPOSE_FILE=.*radware/d' -e 's/^#radware-original# //' "$PERSIST_PATH"
+  if [ ! -s "$PERSIST_PATH" ] && [ ! -f "${BACKUP_DIR:-/nonexistent}/compose-env.bak" ]; then rm -f "$PERSIST_PATH"; fi
+}
+
+# ------------------------------------------------------------------------------------- --persist-in: lines in their own files
+#
+# PERSIST-IN-1 (2026-11-08): a deployment that runs Compose with its own list of files (a vendor on-premise install) recreates the
+# gateway from those files only, so an override of ours is dropped by its next deploy, silently (measured on a copy of
+# a customer's install: a test card reached the model). Its vendor names the files an update keeps. With --persist-in the
+# mounts go into one of them, and the guardrail into the config file the gateway loads, each line marked $OWN_MARK.
+
+own_mounts_json(){
+  local opt; opt="$(selinux_mount_option)"
+  local items=("$HOME_DIR/key:$KEY_DIR_IN_TARGET:$opt")
+  if [ "$DROP_IN" = "no" ]; then items+=("$HOME_DIR/runtime/$MODULE_NAME:$CFG_DIR/$MODULE_NAME:$opt"); fi
+  local out="[" item sep=""
+  for item in "${items[@]}"; do out+="$sep$(json_str "$item")"; sep=","; done
+  printf '%s]' "$out"
+}
+
+own_compose_options(){ printf '{"service":%s,"mounts":%s}' "$(json_str "$COMPOSE_SERVICE")" "$(own_mounts_json)"; }
+
+# own_lines_edit add|remove compose|config FILE OUT: the new text of FILE in OUT, made and read back by the helper.
+own_lines_edit(){
+  local action="$1" kind="$2" file="$3" out="$4" options="{}"
+  [ "$kind" = "compose" ] && options="$(own_compose_options)"
+  helper own-lines "$action" "$kind" "$options" < "$file" || return 2
+  case "$(r result)" in
+    changed|unchanged) r text | base64 -d > "$out"; [ "$(r result)" = "changed" ] && return 0; return 1 ;;
+    *) return 3 ;;
+  esac
+}
+
+# Same owner, mode and SELinux label, swapped in one step: a container that mounts this one file keeps reading the
+# old one until it is recreated, so it never starts on half of the change.
+replace_file(){ # target new-content
+  local tmp; tmp="$(dirname "$1")/.radware-new-$$-$(basename "$1")"
+  cp -a "$1" "$tmp" && cat "$2" > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
+}
+
+# A run killed while it swapped a file leaves its temporary copy beside that file. The lock keeps other runs out.
+remove_stale_new_files(){ # file...
+  local file
+  for file in "$@"; do
+    [ -n "$file" ] || continue
+    rm -f "$(dirname "$file")"/.radware-new-[0-9]*-"$(basename "$file")" 2>/dev/null || true
+  done
+  return 0
+}
+
+check_persist_in(){
+  [ -n "$PERSIST_IN_ARG" ] || return 0
+  [ "$GW_KIND" = "compose" ] || fail E250 "--persist-in is for a gateway started by Docker Compose; this one runs as: $GW_KIND." "" "Run the installer again without --persist-in."
+  local file="$PERSIST_IN_ARG" listed="no" item old_ifs="$IFS"
+  case "$file" in /*) ;; *) file="$COMPOSE_WORKDIR/$file" ;; esac
+  file="$(realpath -m "$file")"
+  IFS=','; for item in $COMPOSE_FILES; do if [ "$(realpath -m "$item")" = "$file" ]; then listed="yes"; fi; done; IFS="$old_ifs"
+  [ "$listed" = "yes" ] || fail E251 "$PERSIST_IN_ARG is not one of the Compose files this gateway was started with." "They are: ${COMPOSE_FILES//,/, }" "Name one of those files with --persist-in: the one your deploys keep."
+  { [ -f "$file" ] && [ -w "$file" ]; } || fail E252 "Cannot write $file." "" "Run the installer with sudo, or check the permissions of that file."
+  if [ -z "$CONFIG_HOST" ] || [ ! -f "$CONFIG_HOST" ]; then
+    fail E253 "The gateway's configuration ${CONFIG_PATH:-(none)} is not a file from this machine (it comes with the image), so the Radware lines cannot be added to it." "" "Run the installer without --persist-in, or have the configuration mounted from a file on this machine first."
+  fi
+  [ -w "$CONFIG_HOST" ] || fail E252 "Cannot write $CONFIG_HOST." "" "Run the installer with sudo, or check the permissions of that file."
+  # A symbolic link is followed: the lines go in the file it points to, so the copies hold that file's content and a
+  # rollback really puts it back (a copy of the link would point at the changed file). The compose file is resolved above.
+  CONFIG_HOST="$(realpath -e "$CONFIG_HOST")"
+  if [ -f "$HOME_DIR/state.env" ]; then
+    local kind; kind="$(. "$HOME_DIR/state.env"; printf '%s' "${PERSIST_KIND:-}")"
+    case "$kind" in
+      ''|infiles) ;;
+      *) fail E256 "This gateway was installed without --persist-in." "" "Undo that installation first:  sudo bash $HOME_DIR/install.sh uninstall
+Then run the installer again with --persist-in." ;;
+    esac
+  fi
+  PERSIST_IN_FILE="$file"; DROP_IN="no"
+  # Tried now, on copies in memory: a file written in a way these edits do not handle stops here, before any change.
+  local pair kind target rc
+  for pair in "compose|$PERSIST_IN_FILE" "config|$CONFIG_HOST"; do
+    kind="${pair%%|*}"; target="${pair#*|}"; rc=0
+    own_lines_edit add "$kind" "$target" "$LOG_DIR/.own-$kind-new" || rc=$?
+    rm -f "$LOG_DIR/.own-$kind-new"
+    case "$rc" in
+      0) OWN_LINES_MISSING="yes" ;;
+      1) ;;
+      3) fail E255 "The installer cannot add its lines to $target safely: $(r why)." "" "Nothing was changed. Add the lines yourself as the guide shows (Compose with your own list of files), or run without --persist-in." ;;
+      *) fail E254 "Could not prepare the change of $target." "$(r helper_error)" "Nothing was changed. Please send the support file to Radware." ;;
+    esac
+  done
+  ok "The change goes in your own files, which your deploys keep: $PERSIST_IN_FILE and $CONFIG_HOST"
+}
+
+apply_compose_in_files(){
+  local compose_new="$LOG_DIR/.own-compose-new" config_new="$LOG_DIR/.own-config-new" rc kind
+  remove_stale_new_files "$PERSIST_IN_FILE" "$CONFIG_HOST"
+  mkdir -p "$HOME_DIR/original"; chmod 700 "$HOME_DIR/original"
+  cp -a "$PERSIST_IN_FILE" "$BACKUP_DIR/compose-file.before"; cp -a "$CONFIG_HOST" "$BACKUP_DIR/config-file.before"
+  # Kept until uninstall, so their files come back byte for byte. Only a copy without our lines counts.
+  if ! grep -q "$OWN_MARK" "$PERSIST_IN_FILE"; then cp -a "$PERSIST_IN_FILE" "$HOME_DIR/original/compose-file"; fi
+  if ! grep -q "$OWN_MARK" "$CONFIG_HOST"; then cp -a "$CONFIG_HOST" "$HOME_DIR/original/config-file"; fi
+  for kind in compose config; do
+    local target="$PERSIST_IN_FILE" out="$compose_new"
+    [ "$kind" = "config" ] && { target="$CONFIG_HOST"; out="$config_new"; }
+    rc=0; own_lines_edit add "$kind" "$target" "$out" || rc=$?
+    case "$rc" in
+      0|1) ;;
+      3) fail E255 "The installer cannot add its lines to $target safely: $(r why)." "" "Nothing was changed. Please send the support file to Radware." ;;
+      *) fail E254 "Could not prepare the change of $target." "$(r helper_error)" "Nothing was changed. Please send the support file to Radware." ;;
+    esac
+  done
+  PERSIST_KIND="infiles"; PERSIST_PATH="$PERSIST_IN_FILE"
+  write_state applying
+  # Undone in this order: the files first, then Compose recreates the gateway from them.
+  add_rollback "compose_up_after_restore"
+  add_rollback "restore_own_files_from_backup"
+  replace_file "$PERSIST_IN_FILE" "$compose_new" || fail E257 "Could not write $PERSIST_IN_FILE." "" "Please send the support file to Radware."
+  replace_file "$CONFIG_HOST" "$config_new" || fail E257 "Could not write $CONFIG_HOST." "" "Please send the support file to Radware."
+  rm -f "$compose_new" "$config_new"
+  say "  Applying with Docker Compose, from your own files (the gateway is down for as long as LiteLLM takes to start)..."
+  # Files that already held the lines leave Compose nothing to change, yet the module or the key may be new.
+  if [ "$ALREADY_INSTALLED" = "yes" ]; then FORCE_RECREATE="yes"; fi
+  if ! compose_up ""; then
+    fail E531 "Docker Compose could not recreate the gateway." "$(run_why)" "Please send the support file to Radware."
+  fi
+  FORCE_RECREATE="no"
+  refresh_target_after_recreate
+}
+
+# A repair puts back files that already held the lines, so only a forced recreate brings back the earlier module and key.
+compose_up_after_restore(){ FORCE_RECREATE="$ALREADY_INSTALLED"; compose_up ""; local rc=$?; FORCE_RECREATE="no"; return "$rc"; }
+
+restore_own_files_from_backup(){
+  [ -n "$BACKUP_DIR" ] || return 0
+  if [ -f "$BACKUP_DIR/compose-file.before" ] && [ -n "$PERSIST_IN_FILE" ]; then replace_file "$PERSIST_IN_FILE" "$BACKUP_DIR/compose-file.before"; fi
+  if [ -f "$BACKUP_DIR/config-file.before" ] && [ -n "$CONFIG_HOST" ]; then replace_file "$CONFIG_HOST" "$BACKUP_DIR/config-file.before"; fi
+}
+
+# Uninstall: only the marked lines go. A file nobody changed since comes back byte for byte from the copy taken
+# before the first installation; one somebody changed keeps those changes.
+remove_own_lines_from_files(){
+  local kind target out original rc
+  remove_stale_new_files "$PERSIST_PATH" "$CONFIG_HOST"
+  for kind in compose config; do
+    target="$PERSIST_PATH"; original="$HOME_DIR/original/compose-file"
+    [ "$kind" = "config" ] && { target="$CONFIG_HOST"; original="$HOME_DIR/original/config-file"; }
+    [ -n "$target" ] && [ -f "$target" ] || continue
+    out="$LOG_DIR/.own-$kind-clean"; rc=0
+    own_lines_edit remove "$kind" "$target" "$out" || rc=$?
+    case "$rc" in
+      0)
+        # $(cat) drops trailing newlines, so a newline the edit added at the very end does not count as a change.
+        if [ -f "$original" ] && [ "$(cat "$out")" = "$(cat "$original")" ]; then cat "$original" > "$out"; fi
+        replace_file "$target" "$out" || fail E640 "Could not write $target." "" "Remove the lines marked $OWN_MARK from it by hand."
+        ok "Removed the Radware lines from $target"
+        ;;
+      1) ;;
+      3) fail E640 "Could not take the Radware lines out of $target safely: $(r why)." "" "Remove the lines marked $OWN_MARK from $target by hand (the comment above them says so too), then run this again." ;;
+      *) fail E640 "Could not read $target." "$(r helper_error)" "Remove the lines marked $OWN_MARK from it by hand, then run this again." ;;
+    esac
+    rm -f "$out"
+  done
+}
+
+# For status: are the lines still in both files, and does the running gateway have the module?
+own_lines_report(){
+  local missing=0
+  if [ -n "$PERSIST_PATH" ] && ! grep -q "$OWN_MARK" "$PERSIST_PATH" 2>/dev/null; then
+    warn "The Radware lines are gone from $PERSIST_PATH. The next deploy starts the gateway without the module.$( grep -q "$OWN_MARK" "$CONFIG_HOST" 2>/dev/null && printf ' The config still names it, so LiteLLM will not start.') Run the installer again now."
+    missing=$((missing + 1))
+  fi
+  if [ -n "$CONFIG_HOST" ] && ! grep -q "$OWN_MARK" "$CONFIG_HOST" 2>/dev/null; then
+    warn "The Radware lines are gone from $CONFIG_HOST. The next deploy starts the gateway without the protection. Run the installer again."
+    missing=$((missing + 1))
+  fi
+  [ "$missing" = 0 ] && ok "The Radware lines are in your files: $PERSIST_PATH and $CONFIG_HOST"
+  return "$missing"
+}
+
+running_has_own_module(){
+  "$CTR" inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$GW_ID" 2>/dev/null | grep -x "$KEY_DIR_IN_TARGET" >/dev/null
+}
+
+apply_compose(){
+  if [ -n "$PERSIST_IN_FILE" ]; then apply_compose_in_files; return 0; fi
+  local override="$HOME_DIR/runtime/compose-override.yaml"
+  helper compose-override "{\"service\":$(json_str "$COMPOSE_SERVICE"),\"where\":$(json_str "$CONFIG_WHERE"),\"wrapper_path\":$(json_str "$WRAPPER_PATH"),\"mounts\":$(mounts_json)}" < <("$CTR" inspect "$GW_ID") \
+    || fail E530 "Could not prepare the Compose change." "$(r helper_error)" "Nothing was changed. Please send the support file to Radware."
+  r override | base64 -d > "$override"
+  chmod 644 "$override"
+  say "  Applying with Docker Compose (the gateway is down for as long as LiteLLM takes to start)..."
+  if [ "$ALREADY_INSTALLED" = "yes" ]; then add_rollback "compose_up $(printf '%q' "$override")"; else add_rollback "compose_up ''"; fi
+  if ! compose_up "$override"; then
+    fail E531 "Docker Compose could not recreate the gateway." "$(run_why)" "Please send the support file to Radware."
+  fi
+  refresh_target_after_recreate
+  persist_compose
+}
+
+refresh_target_after_recreate(){
+  case "$GW_KIND" in
+    compose)
+      GW_ID="$("$CTR" ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$COMPOSE_SERVICE" | head -1 | cut -c1-12)"
+      TARGET_ID="$GW_ID"
+      [ -n "$GW_ID" ] && GW_NAME="$("$CTR" inspect -f '{{.Name}}' "$GW_ID" | sed 's#^/##')"
+      ;;
+    run)
+      GW_ID="$("$CTR" inspect -f '{{.Id}}' "$GW_NAME" 2>/dev/null | cut -c1-12 || true)"; TARGET_ID="$GW_ID"
+      ;;
+  esac
+  return 0
+}
+
+apply_systemd(){
+  local dropin_dir="/etc/systemd/system/$SYSTEMD_UNIT.d" dropin
+  dropin="$dropin_dir/radware-litellm.conf"
+  local exec_path; exec_path="$(systemctl show -p ExecStart "$SYSTEMD_UNIT" 2>/dev/null | sed -nE 's/.*path=([^ ;]+).*/\1/p')"
+  case "$exec_path" in
+    *litellm*|*python*) ;;
+    *)
+      write_manual_package
+      stop_for_manual_step "The service $SYSTEMD_UNIT starts through a script ($exec_path), so the installer cannot change its command safely." \
+        "The files and the steps are ready in $HOME_DIR/manual. Follow README.txt there, then run: install.sh test"
+      ;;
+  esac
+  local argv=() item line=""
+  while IFS= read -r -d '' item; do argv+=("$item"); done < "/proc/$GW_PID/cmdline"
+  local skip="no" found="no"
+  for item in "${argv[@]}"; do
+    if [ "$skip" = "yes" ]; then line+=" $WRAPPER_PATH"; skip="no"; found="yes"; continue; fi
+    case "$item" in
+      --config|-c) line+=" $item"; skip="yes" ;;
+      --config=*) line+=" --config=$WRAPPER_PATH"; found="yes" ;;
+      *' '*) line+=" \"$item\"" ;;
+      *) line+=" $item" ;;
+    esac
+  done
+  [ "$found" = "yes" ] || line+=" --config $WRAPPER_PATH"
+  mkdir -p "$dropin_dir"
+  if [ "$CONFIG_WHERE" = "env" ]; then
+    printf '# Managed by the Radware Agentic AI Protection installer. Removed by: install.sh uninstall\n[Service]\nEnvironment=CONFIG_FILE_PATH=%s\n' "$WRAPPER_PATH" > "$dropin"
+  else
+    printf '# Managed by the Radware Agentic AI Protection installer. Removed by: install.sh uninstall\n[Service]\nExecStart=\nExecStart=%s\n' "${line# }" > "$dropin"
+  fi
+  add_rollback "rm -f $(printf '%q' "$dropin"); systemctl daemon-reload; systemctl restart $(printf '%q' "$SYSTEMD_UNIT")"
+  PERSIST_KIND="systemd-dropin"; PERSIST_PATH="$dropin"
+  run systemctl daemon-reload || true
+  say "  Restarting $SYSTEMD_UNIT..."
+  run systemctl restart "$SYSTEMD_UNIT" || fail E540 "The service could not be restarted." "$(run_why)" "Please send the support file to Radware."
+  sleep 2
+  GW_PID="$(systemctl show -p MainPID --value "$SYSTEMD_UNIT" 2>/dev/null || true)"
+}
+
+k8s_apply_files(){
+  local key_dir="$HOME_DIR/key" runtime="$HOME_DIR/runtime" from=()
+  from=(--from-file=agentic.key="$key_dir/agentic.key" --from-file=settings.json="$key_dir/settings.json")
+  [ -f "$key_dir/ca.pem" ] && from+=(--from-file=ca.pem="$key_dir/ca.pem")
+  "${KUBECTL[@]}" -n "$K8S_NS" create secret generic radware-agentic-key "${from[@]}" --dry-run=client -o yaml | "${KUBECTL[@]}" -n "$K8S_NS" apply -f - >>"$LOG" 2>&1
+  "${KUBECTL[@]}" -n "$K8S_NS" create configmap radware-agentic-files --from-file="$MODULE_NAME=$runtime/$MODULE_NAME" --from-file="$WRAPPER_NAME=$runtime/$WRAPPER_NAME" --dry-run=client -o yaml | "${KUBECTL[@]}" -n "$K8S_NS" apply -f - >>"$LOG" 2>&1
+}
+
+apply_kubernetes(){
+  local kind_name="$K8S_RESOURCE" files_hash
+  files_hash="$(cat "$HOME_DIR/runtime/$MODULE_NAME" "$HOME_DIR/runtime/$WRAPPER_NAME" "$HOME_DIR/key/settings.json" | sha256sum | cut -c1-16)"
+  k8s_apply_files || fail E550 "Could not create the Secret and ConfigMap in namespace $K8S_NS." "" "Check that your kubectl user may create Secrets and ConfigMaps there."
+  add_rollback "${KUBECTL[*]} -n $K8S_NS delete secret radware-agentic-key --ignore-not-found; ${KUBECTL[*]} -n $K8S_NS delete configmap radware-agentic-files --ignore-not-found"
+  local options="{\"files_hash\":\"$files_hash\",\"uid\":\"$TARGET_UID\",\"container\":$(json_str "$K8S_CONTAINER"),\"secret\":\"radware-agentic-key\",\"key_dir\":$(json_str "$KEY_DIR_IN_TARGET"),\"files_configmap\":\"radware-agentic-files\",\"cfg_dir\":$(json_str "$CFG_DIR"),\"where\":$(json_str "$CONFIG_WHERE"),\"wrapper_path\":$(json_str "$WRAPPER_PATH")}"
+  helper k8s-patch "$options" < <("${KUBECTL[@]}" -n "$K8S_NS" get "$kind_name" -o json) || fail E551 "Could not prepare the Kubernetes change." "$(r helper_error)" "Nothing was changed. Please send the support file to Radware."
+  local patch; patch="$(r patch | base64 -d)"
+  printf '%s' "$patch" > "$BACKUP_DIR/k8s-patch.json"
+  say "  Rolling out the gateway in Kubernetes (rolling update)..."
+  add_rollback "${KUBECTL[*]} -n $K8S_NS rollout undo $kind_name; ${KUBECTL[*]} -n $K8S_NS rollout status $kind_name --timeout=${START_TIMEOUT}s"
+  run "${KUBECTL[@]}" -n "$K8S_NS" patch "$kind_name" --type=json --patch-file "$BACKUP_DIR/k8s-patch.json" \
+    || fail E552 "Kubernetes refused the change." "$(run_why)" "Please send the support file to Radware."
+  if ! run_wait "${KUBECTL[@]}" -n "$K8S_NS" rollout status "$kind_name" --timeout="${START_TIMEOUT}s"; then
+    local pods; pods="$("${KUBECTL[@]}" -n "$K8S_NS" get pods 2>&1 | tail -10)"
+    log_block "$pods"
+    fail E553 "The new gateway pods did not become ready." "$(run_why)" "Please send the support file to Radware."
+  fi
+  if [ -n "$K8S_HELM" ]; then
+    PERSIST_KIND="helm"
+    NOTES+=("This gateway is managed by Helm (release $K8S_HELM). The next helm upgrade returns it to your original config: it keeps running, but unprotected, and install.sh status will say so. To make it permanent, re-run install.sh after each upgrade or add these changes to your chart values; the exact change is in $BACKUP_DIR/k8s-patch.json.")
+  fi
+}
+
+apply_change(){
+  case "$GW_KIND" in
+    compose) apply_compose ;;
+    run) recreate_with_rollback_docker_run ;;
+    systemd) apply_systemd ;;
+    k8s) apply_kubernetes ;;
+    process)
+      ROLLBACK=(); CHANGED="no"
+      write_state manual
+      stop_for_manual_step "The gateway runs as a plain process on this machine, so only you can restart it." \
+        "Everything is in place. Restart the gateway with this option: --config $WRAPPER_PATH
+Then check it with: sudo bash $HOME_DIR/install.sh test"
+      ;;
+    *) fail E560 "Unknown way of running the gateway: $GW_KIND." "" "Please send the support file to Radware." ;;
+  esac
+}
+
+verify_after_change(){
+  local rc=0
+  wait_for_gateway "$START_TIMEOUT" after-change || rc=$?
+  if [ "$rc" != 0 ]; then
+    local text=""
+    case "$GW_RUNTIME" in
+      docker|podman) text="$("$CTR" logs --tail 80 "$TARGET_ID" 2>&1 || true)" ;;
+      k8s) text="$("${KUBECTL[@]}" -n "$K8S_NS" logs "$K8S_RESOURCE" -c "$K8S_CONTAINER" --tail=80 2>&1 || true)" ;;
+      process) text="$(journalctl -u "$SYSTEMD_UNIT" -n 80 --no-pager 2>&1 || true)" ;;
+    esac
+    log_block "$text"
+    fail E570 "The gateway did not come back after the change." "$(explain_start_failure "$text")" "Please send the support file to Radware."
+  fi
+  ok "The gateway is up"
+  if ! prove_gateway after-change; then
+    fail E571 "The gateway is up, but the protection did not pass its checks." "$TEST_FAILURE" "${TEST_TODO:-Please send the support file to Radware.}"
+  fi
+  report_proof
+}
+
+# ------------------------------------------------------------------------------------- when a person has to do the last step
+
+stop_for_manual_step(){ # what, steps
+  log "MANUAL $1"
+  local bundle; bundle="$(make_support_bundle E900 "$1" "")" || bundle=""
+  printf '\n%s%s%s\n\n%s\n' "$c_bold" "$1" "$c_0" "$2"
+  if [ -n "$bundle" ]; then printf '\nReport of this run: %s\n' "$bundle"; fi
+  exit 3
+}
+
+write_manual_package(){
+  local dir="$HOME_DIR/manual"
+  mkdir -p "$dir"
+  printf '%s' "$MODULE_B64" | base64 -d > "$dir/$MODULE_NAME"
+  {
+    printf '# Add this to the configuration your gateway loads, or include your config from it.\n'
+    printf 'guardrails:\n  - guardrail_name: radware-agentic\n    litellm_params:\n      guardrail: radware_agentic_guardrail.RadwareAgenticGuardrail\n      mode: [pre_call, post_call]\n      default_on: true\n'
+  } > "$dir/$WRAPPER_NAME"
+  cat > "$dir/$SETTINGS_NAME" <<EOF
+{
+  "api_key_file": "/etc/radware-agentic/agentic.key",
+  "api_base": "${ENDPOINT:-$NEW_ENDPOINT}",
+  "fail_mode": "$FAIL_MODE",
+  "on_block": "$ON_BLOCK",
+  "diagnostics_file": "$DIAGNOSTICS_IN_TARGET"
+}
+EOF
+  cat > "$dir/README.txt" <<EOF
+Radware Agentic AI Protection for LiteLLM: the steps for this setup
+
+1. Put $MODULE_NAME and $SETTINGS_NAME in the same folder as the config file the gateway loads.
+2. Add the guardrails block from $WRAPPER_NAME to that config.
+   Leave the file as it is if your gateway can load it with an include of your own config.
+3. Put your Radware API key, alone, in /etc/radware-agentic/agentic.key inside the gateway.
+4. Restart the gateway.
+5. Check it: send a prompt that contains the test card number 4111 1111 1111 1111.
+   The reply must say "Blocked by Radware Agentic AI Protection" and give an Event ID.
+
+If the module is missing while the config names it, LiteLLM will not start, so do step 1 first.
+EOF
+  chmod -R go-rwx "$dir"
+}
+
+# ------------------------------------------------------------------------------------- commands
+
+print_plan(){
+  say ""
+  say "  What will change:"
+  if [ -n "$STARTED_BY" ] && [ "$GW_KIND" != "compose" ]; then
+    say "    - Nothing automatically: the '$GW_NAME' container is started by the systemd service $STARTED_BY${STARTED_BY_FILE:+ ($STARTED_BY_FILE)},"
+    say "      which would undo a change made to the container alone"
+    say "    - install.sh prepares the files and the exact steps in $HOME_DIR/manual, to put into that service,"
+    say "      then: install.sh test"
+    say ""
+    return 0
+  fi
+  case "$GW_KIND" in
+    compose)
+      if [ -n "$PERSIST_IN_FILE" ]; then
+        say "    - The '$COMPOSE_SERVICE' service gets recreated by Docker Compose from your own files, as your deploys do"
+        say "    - $PERSIST_IN_FILE gets the lines that mount the module and the key"
+        say "    - $CONFIG_HOST gets the guardrails block that loads the module"
+        say "    - Every added line is marked $OWN_MARK; copies of both files are kept, and uninstall takes the lines out"
+      else
+        say "    - The '$COMPOSE_SERVICE' service gets recreated by Docker Compose, with a small override added"
+      fi
+      ;;
+    run)
+      say "    - The '$GW_NAME' container is replaced by an identical one, plus the added files. The old one is kept until the new one passes."
+      if [ "$COMPOSE_DRIFT" = "yes" ]; then
+        say "    - Not through Compose: its files no longer match the running container, and Compose would apply those"
+        say "      differences too. A later docker compose up rebuilds it without the protection."
+      fi
+      ;;
+    k8s) say "    - $K8S_RESOURCE gets a Secret and a ConfigMap, through a rolling update (undone automatically on failure)" ;;
+    systemd) say "    - The service $SYSTEMD_UNIT gets a drop-in and a restart" ;;
+    process) say "    - You restart the gateway yourself with one changed option" ;;
+  esac
+  if [ -n "$CONFIG_PATH" ] && [ -z "$PERSIST_IN_FILE" ]; then say "    - Your config $CONFIG_PATH stays exactly as it is; a small wrapper config includes it"; fi
+  if [ "$DROP_IN" = "yes" ]; then say "    - Two files are added beside it, in $CFG_DIR_HOST"; fi
+  say "    - The key and settings go in $HOME_DIR/key"
+  if [ "$FAIL_MODE" = "open" ]; then
+    say "    - Requests go through if Radware cannot answer, with a warning in the gateway log (--fail-mode open)"
+  else
+    say "    - Requests are stopped if Radware cannot answer (--fail-mode close)"
+  fi
+  say "    - Everything is restored automatically if a check fails. Undo anytime: install.sh uninstall"
+  say ""
+}
+
+print_notes(){
+  local note
+  for note in "${NOTES[@]:-}"; do [ -n "$note" ] && { say ""; say "  Note: $note"; }; done
+  return 0
+}
+
+final_report(){
+  printf '\n%s%sDone. The gateway is protected by Radware.%s\n\n' "$c_ok" "$c_bold" "$c_0"
+  log "DONE"
+  [ -n "${TEST_EVENT_IDS// /}" ] && say "  Find the test events in the portal, under Security Events: $TEST_EVENT_IDS"
+  say "  Agent: ${RADWARE_AGENT:-unknown}    Endpoint: $ENDPOINT"
+  if [ "$PERSIST_KIND" = "infiles" ]; then
+    say "  Your deploys keep the protection: the lines are in $PERSIST_PATH and $CONFIG_HOST, marked $OWN_MARK."
+  fi
+  print_notes
+  say ""
+  if [ ! -f "$HOME_DIR/install.sh" ]; then say "  Keep install.sh: status, test, rotate-key and uninstall all run from it."; fi
+  say "  After some real traffic, run: sudo bash $HOME_DIR/install.sh status"
+  say "  It shows which users the portal sees, so you know whether the identity needs attention."
+  say "  Log of this run: $LOG"
+  say ""
+}
+
+runtime_fingerprint(){
+  # With --persist-in the gateway loads its own config, so the wrapper (used by the temporary copy only) does not count.
+  local wrapper="$HOME_DIR/runtime/$WRAPPER_NAME"
+  [ "$PERSIST_KIND" = "infiles" ] && wrapper=""
+  { cat "$HOME_DIR/runtime/$MODULE_NAME" ${wrapper:+"$wrapper"} "$HOME_DIR/key/settings.json" "$HOME_DIR/runtime/$SETTINGS_NAME" 2>/dev/null || true; } | sha256sum | cut -d' ' -f1
+}
+
+# A first install that does not finish leaves no key and no module behind.
+remove_new_files(){ # a first installation that did not finish: nothing of it stays (its backups and log do)
+  remove_drop_in_files
+  rm -rf "$HOME_DIR/key" "$HOME_DIR/runtime" "$HOME_DIR/original"
+}
+
+restore_previous_files(){
+  local saved="$BACKUP_DIR/previous"
+  [ -d "$saved" ] || return 0
+  rm -rf "$HOME_DIR/runtime" "$HOME_DIR/key"
+  cp -a "$saved/runtime" "$saved/key" "$HOME_DIR/"
+  if [ -f "$saved/state.env" ]; then cp -a "$saved/state.env" "$HOME_DIR/state.env"; fi
+  place_drop_in_files
+}
+
+cmd_install(){
+  TOTAL_STEPS=7
+  [ "$DRY_RUN" = "yes" ] && TOTAL_STEPS=6
+  mkdir -p "$HOME_DIR" 2>/dev/null || true
+  printf '%sRadware Agentic AI Protection for LiteLLM%s - installer %s\n' "$c_bold" "$c_0" "$INSTALLER_VERSION"
+  acquire_lock
+  if [ -f "$HOME_DIR/state.env" ] && [ "$(. "$HOME_DIR/state.env" 2>/dev/null; printf '%s' "${STATUS:-}")" = "applying" ]; then fail_interrupted_run E106; fi
+  if [ -f "$HOME_DIR/state.env" ]; then HAD_STATE="yes"; fi
+  step "Checking this machine"; check_machine
+  step "Finding the LiteLLM gateway"; find_gateway
+  step "Checking the gateway"; check_gateway; check_persist_in
+  step "Checking access to Radware from inside the gateway"; reach_radware
+  step "Checking the Radware API key"; get_key; choose_fail_mode
+  step "Trying the change on a temporary copy of your gateway"
+  backup_now
+  local before=""
+  if [ "$ALREADY_INSTALLED" = "yes" ]; then before="$(runtime_fingerprint)"; fi
+  if [ "$ALREADY_INSTALLED" = "yes" ] || [ "$HAD_STATE" = "yes" ]; then add_rollback "restore_previous_files"; else add_rollback "remove_new_files"; fi
+  write_runtime_files
+  if [ "$FILES_LOST" = "yes" ]; then
+    place_drop_in_files
+    ok "The files beside your config are back; no restart was needed"
+  fi
+  if [ "$ALREADY_INSTALLED" = "yes" ] && [ "$before" = "$(runtime_fingerprint)" ] && [ "$OWN_LINES_MISSING" = "no" ]; then
+    info "The files are the same as the running ones, so nothing needs to change"
+    STEP_N=$((TOTAL_STEPS - 1))
+    step "Proving the protection on your gateway"
+    if ! prove_gateway refresh; then
+      fail E571 "The gateway runs with the module, but the protection did not pass its checks." "$TEST_FAILURE" "${TEST_TODO:-Please send the support file to Radware.}"
+    fi
+    report_proof
+    ROLLBACK=(); CHANGED="no"
+    write_state installed
+    final_report
+    return 0
+  fi
+  place_drop_in_files
+  run_canary
+  case "$GW_RUNTIME" in docker|podman) ;; *) info "Not available for this kind of gateway; the rollout below is undone automatically on failure" ;; esac
+  if [ "$DRY_RUN" = "yes" ]; then
+    run_rollback
+    print_plan
+    local bundle; bundle="$(make_support_bundle none "dry run completed" "")" || bundle=""
+    printf '%sDry run complete: nothing was changed on your gateway.%s\nReport: %s\n' "$c_ok" "$c_0" "$bundle"
+    return 0
+  fi
+  print_plan
+  if ! confirm "Apply this now?"; then
+    ROLLBACK_RESULT="nothing was changed"
+    run_rollback
+    say "  Stopped. Nothing was changed."
+    exit 4
+  fi
+  step "Installing and proving it on your gateway"
+  APPLIED="yes"
+  write_state applying
+  apply_change
+  verify_after_change
+  case "$GW_KIND" in run) finish_docker_run ;; esac
+  ROLLBACK=(); CHANGED="no"
+  write_state installed
+  final_report
+}
+
+gateway_access_log(){
+  case "$GW_RUNTIME" in
+    docker|podman) "$CTR" logs --tail 20000 "$GW_ID" 2>&1 ;;
+    k8s) "${KUBECTL[@]}" -n "$K8S_NS" logs "$K8S_RESOURCE" -c "$K8S_CONTAINER" --tail=20000 2>/dev/null ;;
+    # Since the service last started: a journal holds whatever ran under that name before, on any LiteLLM version.
+    process)
+      if [ -n "$SYSTEMD_UNIT" ]; then
+        local since; since="$(systemctl show -p ActiveEnterTimestamp --value "$SYSTEMD_UNIT" 2>/dev/null | awk '{print $2" "$3}' || true)"
+        journalctl -u "$SYSTEMD_UNIT" ${since:+--since "$since"} -n 20000 --no-pager 2>/dev/null
+      fi
+      ;;
+  esac
+}
+
+# Which model routes real traffic uses, from the gateway's own log: paths and counts only.
+report_routes(){
+  helper routes < <(gateway_access_log || true) || return 0
+  if [ -z "$(r routes)" ] && [ "$(r request_lines)" = "0" ] && [ "$(r log_lines)" -gt 2 ] 2>/dev/null; then
+    info "The gateway's log holds no request lines, as with LITELLM_LOG=ERROR, so the routes in use cannot be told from it."
+    return 0
+  fi
+  if [ -z "$(r routes)" ]; then
+    info "The gateway's log shows no model calls yet, so the routes in use are not known. 'status' reports them once there is traffic."
+    return 0
+  fi
+  say "  Model routes in the gateway's log: $(r routes)"
+  if [ -n "$(r routes_prompt_only)" ]; then
+    warn "On calls to $(r routes_prompt_only) Radware checks the prompts, but LiteLLM gives it no way to check the tool calls in the answers. To check both, point those callers at /v1/chat/completions on the gateway. From LiteLLM 1.90, /v1/messages and /v1beta/models/... check both too."
+  fi
+  if [ -n "$(r routes_uncovered)" ]; then
+    warn "Calls on $(r routes_uncovered) are not proven to be inspected by Radware. Point those callers at /v1/chat/completions on the gateway."
+  fi
+  if [ -z "$(r routes_prompt_only)$(r routes_uncovered)$(r routes_closed)" ]; then
+    ok "Every model route in use is inspected by Radware, prompts and tool calls"
+  fi
+}
+
+cmd_check(){
+  TOTAL_STEPS=4
+  printf '%sRadware Agentic AI Protection for LiteLLM%s - check (changes nothing)\n' "$c_bold" "$c_0"
+  step "Checking this machine"; check_machine
+  step "Finding the LiteLLM gateway"; find_gateway
+  step "Checking the gateway"; check_gateway; check_persist_in
+  step "Checking access to Radware from inside the gateway"; reach_radware
+  print_plan
+  # The notes said only at the end of an install (Helm, Compose, a service that starts the gateway) matter before it too.
+  if [ ${#NOTES[@]} -gt 0 ]; then print_notes; say ""; fi
+  local bundle; bundle="$(make_support_bundle none "check completed" "")" || bundle=""
+  printf '%sThe check passed. Nothing was changed.%s\n' "$c_ok" "$c_0"
+  [ ${#WARNINGS[@]} -eq 0 ] || printf 'There are %s warnings above.\n' "${#WARNINGS[@]}"
+  printf 'Report: %s\n' "$bundle"
+}
+
+# grep -q stops reading at the first match; under pipefail the writer then dies of SIGPIPE (141) and the
+# answer is "no". podman writes its inspect output in pieces, so status said "not protected" on a
+# protected gateway (RHEL 9.6, podman 5.8). The same applies to the Compose --help checks.
+running_config_is_wrapper(){
+  case "$GW_RUNTIME" in
+    docker|podman) "$CTR" inspect -f '{{.Config.Entrypoint}} {{.Config.Cmd}} {{range .Config.Env}}{{println .}}{{end}}' "$GW_ID" 2>/dev/null | grep "$WRAPPER_NAME" >/dev/null ;;
+    # Only how it starts counts: a helm upgrade puts the command back and leaves the mounts in place.
+    k8s) "${KUBECTL[@]}" -n "$K8S_NS" get "$K8S_RESOURCE" -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$K8S_CONTAINER\")].command} {.spec.template.spec.containers[?(@.name==\"$K8S_CONTAINER\")].args} {.spec.template.spec.containers[?(@.name==\"$K8S_CONTAINER\")].env}" 2>/dev/null | grep "$WRAPPER_NAME" >/dev/null ;;
+    process) tr '\0' ' ' < "/proc/$GW_PID/cmdline" 2>/dev/null | grep "$WRAPPER_NAME" >/dev/null ;;
+  esac
+}
+
+cmd_status(){
+  TOTAL_STEPS=1
+  load_state
+  step "Radware protection on $GW_NAME"
+  local problems=0
+  if [ "$PERSIST_KIND" = "infiles" ]; then
+    if running_has_own_module; then ok "The gateway runs with the Radware module, from your own files"
+    else
+      warn "The gateway runs WITHOUT the Radware module, so it is not protected. Run the installer again."
+      problems=$((problems + 1))
+    fi
+    own_lines_report || problems=$((problems + $?))
+  elif running_config_is_wrapper; then ok "The gateway runs on the Radware configuration"
+  else
+    warn "The gateway is NOT running on the Radware configuration, so it is not protected. An upgrade or a manual restart probably dropped it. Run the installer again."
+    problems=$((problems + 1))
+  fi
+  case "$GW_RUNTIME" in
+    k8s) ;;
+    *)
+      local key_mode; key_mode="$(stat -c '%a' "$HOME_DIR/key/agentic.key" 2>/dev/null || true)"
+      if [ -n "$key_mode" ]; then ok "The key file is in place (mode $key_mode)"; else warn "The key file $HOME_DIR/key/agentic.key is missing"; problems=$((problems + 1)); fi
+      ;;
+  esac
+  if helper alive "$GW_PORT" </dev/null && [ "$(r alive)" = "yes" ]; then ok "The gateway answers on port $GW_PORT"
+  else warn "The gateway does not answer on port $GW_PORT"; problems=$((problems + 1)); fi
+  if [ "$DROP_IN" = "yes" ] && { [ ! -f "$CFG_DIR_HOST/$MODULE_NAME" ] || [ ! -f "$CFG_DIR_HOST/$WRAPPER_NAME" ]; }; then
+    warn "The Radware files beside your config, in $CFG_DIR_HOST, are gone. The gateway will not start the next time it restarts. Run the installer again now."
+    problems=$((problems + 1))
+  fi
+  report_routes
+  if [ -n "$(r routes_closed)" ]; then
+    warn "Calls on $(r routes_closed) are refused: this LiteLLM version runs no guardrail on the Google routes, so they stay closed until the gateway runs LiteLLM 1.90 or later."
+  fi
+  helper decisions "${DIAG_PATH:-$DIAGNOSTICS_IN_TARGET}" </dev/null || true
+  local decisions real; decisions="$(r decisions)"; real="$(r real_decisions)"
+  say ""
+  say "  Decisions since the gateway started: ${decisions:-0} (blocked $(r blocked), failed $(r errors), real traffic ${real:-0})"
+  if [ "${real:-0}" -gt 0 ] 2>/dev/null; then
+    say "  Users the portal sees: $(r users)"
+    say "  Where the name comes from: $(r user_sources)"
+    case "$(r user_sources)" in
+      *fallback*|*user_api_key_alias*)
+        warn "Some traffic has no user name. Your application should send the signed-in user's email in the OpenAI 'user' field, or use one LiteLLM key per user."
+        ;;
+    esac
+    say "  Calls grouped into sessions: $(r sessions_named), each call on its own: $(r sessions_per_call)"
+    if [ "$(r sessions_named)" = "0" ]; then
+      info "No call carries a session id, so each is a separate entry in the portal. It is still checked and attributed. To group them: forward x-opencode-session-id to LiteLLM, and send litellm_session_id with a run id from automations."
+    fi
+  else
+    info "No real traffic yet. Run this again after people have used the gateway, to see which users the portal gets."
+  fi
+  local errors; errors="$(r errors)"
+  if [ "${errors:-0}" -gt 0 ] 2>/dev/null; then warn "$errors checks could not reach Radware. See the recent entries below."; fi
+  if [ "$(r unknown_format)" != "0" ] && [ -n "$(r unknown_format)" ]; then
+    warn "$(r unknown_format) calls came in a format the module does not read, so they were not checked (their fields: $(r unknown_format_fields)). Please send the support file to Radware."
+  fi
+  if [ "$(r not_inspected)" != "0" ] && [ -n "$(r not_inspected)" ]; then
+    info "Calls that are not conversations, such as embeddings, are not checked: $(r not_inspected) so far."
+  fi
+  if [ -n "$(r recent)" ]; then info "Most recent: $(r recent)"; fi
+  say ""
+  [ "$problems" = 0 ] || exit 1
+}
+
+cmd_test(){
+  TOTAL_STEPS=1
+  load_state
+  step "Testing the protection through the gateway"
+  if [ -n "$GATEWAY_KEY_FILE" ]; then GATEWAY_KEY="$(tr -d '\r\n' < "$GATEWAY_KEY_FILE")"; SECRETS+=("$GATEWAY_KEY"); fi
+  helper baseline "$GW_PORT" "$CONFIG_PATH" no < <(printf '%s\n' "$GATEWAY_KEY") || true
+  BASELINE_MODEL="$(r model)"; BASELINE_BENIGN="skipped"; MODEL_CALLS="no"
+  if prove_gateway test; then
+    report_proof
+    say "  Event IDs to find in the portal: $TEST_EVENT_IDS"
+  else
+    fail E610 "The test failed." "$TEST_FAILURE" "Run: install.sh status"
+  fi
+}
+
+cmd_rotate_key(){
+  TOTAL_STEPS=2
+  acquire_lock
+  load_state
+  step "Checking the new key from inside the gateway"
+  ENDPOINT_ARG="$ENDPOINT"; ENDPOINT=""
+  ALLOW_NO_BLOCK="no"
+  local previous_agent="$RADWARE_AGENT"
+  if [ -f "$HOME_DIR/key/ca.pem" ]; then
+    CA_IN_TARGET="$KEY_DIR_IN_TARGET/ca.pem"
+    if [ "$GW_KIND" = "systemd" ] || [ "$GW_KIND" = "process" ]; then CA_IN_TARGET="$HOME_DIR/key/ca.pem"; fi
+  fi
+  get_key
+  step "Putting the new key in force"
+  local key_dir="$HOME_DIR/key"
+  case "$GW_RUNTIME" in
+    k8s)
+      local from=(--from-literal=agentic.key="$RADWARE_KEY") file
+      "${KUBECTL[@]}" -n "$K8S_NS" get secret radware-agentic-key -o json > "$LOG_DIR/.secret-backup.json"
+      chmod 600 "$LOG_DIR/.secret-backup.json"
+      printf '%s' "$RADWARE_KEY" > "$key_dir/agentic.key.new"; chmod 600 "$key_dir/agentic.key.new"; mv "$key_dir/agentic.key.new" "$key_dir/agentic.key"; chmod 400 "$key_dir/agentic.key"
+      local args=(--from-file=agentic.key="$key_dir/agentic.key" --from-file=settings.json="$key_dir/settings.json")
+      [ -f "$key_dir/ca.pem" ] && args+=(--from-file=ca.pem="$key_dir/ca.pem")
+      "${KUBECTL[@]}" -n "$K8S_NS" create secret generic radware-agentic-key "${args[@]}" --dry-run=client -o yaml | "${KUBECTL[@]}" -n "$K8S_NS" apply -f - >>"$LOG" 2>&1
+      rm -f "$LOG_DIR/.secret-backup.json"
+      info "Kubernetes passes a changed Secret to the pods within about two minutes"
+      ;;
+    *)
+      local owner; owner="$(stat -c '%u' "$key_dir/agentic.key" 2>/dev/null || printf 0)"
+      local dir_mode; dir_mode="$(stat -c '%a' "$key_dir" 2>/dev/null || printf 700)"
+      cp -p "$key_dir/agentic.key" "$LOG_DIR/.old-key" 2>/dev/null || true
+      chmod u+w "$key_dir" 2>/dev/null || true
+      ( umask 077; printf '%s' "$RADWARE_KEY" > "$key_dir/agentic.key.new" )
+      chown "$owner" "$key_dir/agentic.key.new" 2>/dev/null || true
+      chmod 400 "$key_dir/agentic.key.new"
+      mv -f "$key_dir/agentic.key.new" "$key_dir/agentic.key"
+      chmod "$dir_mode" "$key_dir" 2>/dev/null || true
+      ;;
+  esac
+  helper baseline "$GW_PORT" "$CONFIG_PATH" no < <(printf '\n') || true
+  BASELINE_MODEL="$(r model)"; BASELINE_BENIGN="skipped"; MODEL_CALLS="no"
+  local attempt tries=1 proved="no"
+  [ "$GW_RUNTIME" = "k8s" ] && tries=12
+  for ((attempt = 1; attempt <= tries; attempt++)); do
+    if prove_gateway rotate; then
+      case "$TEST_EVENT_IDS" in "${RADWARE_AGENT:-x}"-*) proved="yes"; break ;; esac
+      if [ -z "$RADWARE_AGENT" ]; then proved="yes"; break; fi
+    fi
+    [ "$attempt" -lt "$tries" ] && sleep 10
+  done
+  if [ "$proved" != "yes" ]; then
+    if [ -f "$LOG_DIR/.old-key" ]; then mv -f "$LOG_DIR/.old-key" "$key_dir/agentic.key"; ROLLBACK_RESULT="the previous key was put back."; fi
+    fail E620 "The gateway did not start using the new key." "$TEST_FAILURE Expected Event IDs from agent $RADWARE_AGENT, got: $TEST_EVENT_IDS" "Please send the support file to Radware."
+  fi
+  rm -f "$LOG_DIR/.old-key"
+  ok "The new key is in force, with no restart: Event ID $TEST_EVENT_IDS"
+  if [ -n "$previous_agent" ] && [ "$previous_agent" != "$RADWARE_AGENT" ]; then info "Events now go to agent $RADWARE_AGENT (it was $previous_agent)"; fi
+  write_state installed
+  say "  Delete or disable the old key in the portal when you are ready."
+}
+
+# The folder holds what an earlier run of this installer left: its state, its own copy, or the log of a run.
+home_holds_our_files(){
+  [ -n "$HOME_DIR" ] && [ "$HOME_DIR" != "/" ] && [ -d "$HOME_DIR" ] || return 1
+  [ -f "$HOME_DIR/state.env" ] && return 0
+  is_installer_copy "$HOME_DIR/install.sh" && return 0
+  ls "$HOME_DIR"/logs/*/wizard.log >/dev/null 2>&1
+}
+is_installer_copy(){ sed -n 2p "$1" 2>/dev/null | grep 'Radware Agentic AI Protection for the LiteLLM gateway - one-command installer' >/dev/null; }
+
+# Removes only what this installer puts in its folder, by name, and the folder itself when nothing else is left in it:
+# --home may name a folder that holds other files too.
+purge_home(){ # message
+  local d
+  LOG=""
+  rm -rf "$HOME_DIR/key" "$HOME_DIR/runtime" "$HOME_DIR/manual" "$HOME_DIR/original" "$HOME_DIR/state.env" "$HOME_DIR/.lock"
+  if is_installer_copy "$HOME_DIR/install.sh"; then rm -f "$HOME_DIR/install.sh"; fi
+  for d in "$HOME_DIR"/logs/*/; do if [ -f "$d/wizard.log" ]; then rm -rf "$d"; fi; done
+  for d in "$HOME_DIR"/backups/[0-9]*-[0-9]*/; do if [ -d "$d" ]; then rm -rf "$d"; fi; done
+  rmdir "$HOME_DIR/logs" "$HOME_DIR/backups" 2>/dev/null || true
+  LOCK_HELD=""
+  if rmdir "$HOME_DIR" 2>/dev/null; then ok "$1; $HOME_DIR is removed"
+  else ok "$1. $HOME_DIR stays: it holds other files ($(ls -A "$HOME_DIR" 2>/dev/null | head -5 | paste -sd ' ' -))"; fi
+}
+
+cmd_uninstall(){
+  TOTAL_STEPS=2
+  # Already uninstalled: --purge removes what is left, the logs, the backups and this copy of the installer, but only
+  # where an earlier run left them (HOME_WAS_OURS is decided before this run writes its own log there).
+  if [ "$PURGE" = "yes" ] && [ ! -f "$HOME_DIR/state.env" ] && [ "$HOME_WAS_OURS" = "yes" ]; then
+    purge_home "The protection was already removed; removed its logs and backups"
+    return 0
+  fi
+  if [ ! -f "$HOME_DIR/state.env" ] && [ "$HOME_WAS_OURS" = "yes" ]; then
+    ok "Nothing to undo: the protection was already removed. --purge also removes its logs and backups."
+    return 0
+  fi
+  acquire_lock
+  load_state
+  step "Putting $GW_NAME back as it was"
+  case "$GW_KIND" in
+    compose)
+      compose_usable || fail E630 "Docker Compose is not available to undo the change." "" "Install it, or recreate the gateway with your own Compose command."
+      if [ "$PERSIST_KIND" = "infiles" ]; then remove_own_lines_from_files; else remove_compose_persistence; fi
+      compose_up "" || fail E631 "Docker Compose could not recreate the gateway." "$(run_why)" "Run your own docker compose up -d for this service."
+      refresh_target_after_recreate
+      ;;
+    run)
+      if [ "$INTERRUPTED_RUN" = "yes" ]; then
+        # The original container is still here, renamed: it becomes the gateway again, exactly as it was.
+        info "An earlier run stopped while it was replacing the container; the original container is still here"
+        if [ -n "$GW_ID" ]; then run "$CTR" rm -f "$GW_NAME" || fail E639 "Could not remove the half-made container." "$(run_why)" "Please send the support file to Radware."; fi
+        run "$CTR" rename "$GW_NAME-radware-old" "$GW_NAME" || fail E639 "Could not give the original container its name back." "$(run_why)" "Please send the support file to Radware."
+        run "$CTR" update --restart="${ORIGINAL_RESTART:-no}" "$GW_NAME" || true
+        run "$CTR" start "$GW_NAME" || fail E639 "Could not start the original container." "$(run_why)" "Please send the support file to Radware."
+        GW_ID="$("$CTR" inspect -f '{{.Id}}' "$GW_NAME" | cut -c1-12)"; TARGET_ID="$GW_ID"
+      else
+      local options; options="{\"env_file\":$(json_str "$LOG_DIR/.run-env"),\"restore\":{\"config_path\":$(json_str "$CONFIG_PATH"),\"wrapper_path\":$(json_str "$WRAPPER_PATH"),\"home\":$(json_str "$HOME_DIR")}}"
+      helper run-args "$options" < <("$CTR" inspect "$GW_ID") || fail E632 "Could not work out how to recreate the original container." "$(r helper_error)" "Please send the support file to Radware."
+      decode_args "$(r run_args)"
+      local args=("${DECODED_ARGS[@]}") old="$GW_NAME-radware-old" extra_networks; extra_networks="$(r extra_networks)"
+      write_run_env
+      ORIGINAL_RESTART="$("$CTR" inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$GW_ID")"
+      CHANGED="yes"; ROLLBACK=("restore_docker_run $(printf '%q %q %q' "$GW_NAME" "$old" "${ORIGINAL_RESTART:-no}")")
+      run "$CTR" update --restart=no "$GW_ID" || true
+      run "$CTR" stop -t 30 "$GW_ID" || fail E521 "Could not stop the gateway container." "$RUN_OUT" ""
+      run "$CTR" rename "$GW_NAME" "$old" || fail E522 "Could not rename the container." "$RUN_OUT" ""
+      local created=0
+      run_masked "$CTR" "${args[@]}" || created=$?
+      remove_run_env
+      if [ "$created" != 0 ]; then fail E633 "The original container could not be recreated." "$(run_why)" "Please send the support file to Radware."; fi
+      local network
+      for network in $extra_networks; do run "$CTR" network connect "$network" "$GW_NAME" || true; done
+      GW_ID="$("$CTR" inspect -f '{{.Id}}' "$GW_NAME" | cut -c1-12)"; TARGET_ID="$GW_ID"
+      fi
+      ;;
+    systemd)
+      rm -f "$PERSIST_PATH"
+      run systemctl daemon-reload || true
+      run systemctl restart "$SYSTEMD_UNIT" || fail E634 "The service could not be restarted." "$RUN_OUT" ""
+      sleep 2
+      GW_PID="$(systemctl show -p MainPID --value "$SYSTEMD_UNIT" 2>/dev/null || true)"
+      ;;
+    process)
+      if running_config_is_wrapper; then
+        stop_for_manual_step "The gateway still runs with the Radware module, and only you can restart it." \
+          "Restart the gateway with your own configuration: ${CONFIG_PATH:+--config $CONFIG_PATH}
+Then run this again: sudo bash $HOME_DIR/install.sh uninstall"
+      fi
+      ;;
+    k8s)
+      local options; options="{\"container\":$(json_str "$K8S_CONTAINER"),\"config_path\":$(json_str "$CONFIG_PATH"),\"wrapper_path\":$(json_str "$WRAPPER_PATH")}"
+      helper k8s-unpatch "$options" < <("${KUBECTL[@]}" -n "$K8S_NS" get "$K8S_RESOURCE" -o json) || fail E636 "Could not prepare the Kubernetes change." "$(r helper_error)" "Please send the support file to Radware."
+      r patch | base64 -d > "$LOG_DIR/k8s-unpatch.json"
+      run "${KUBECTL[@]}" -n "$K8S_NS" patch "$K8S_RESOURCE" --type=json --patch-file "$LOG_DIR/k8s-unpatch.json" || fail E637 "Kubernetes refused the change." "$(run_why)" "Please send the support file to Radware."
+      run_wait "${KUBECTL[@]}" -n "$K8S_NS" rollout status "$K8S_RESOURCE" --timeout="${START_TIMEOUT}s" || fail E638 "The gateway pods did not become ready." "$(run_why)" "Please send the support file to Radware."
+      "${KUBECTL[@]}" -n "$K8S_NS" delete secret radware-agentic-key --ignore-not-found >>"$LOG" 2>&1 || true
+      "${KUBECTL[@]}" -n "$K8S_NS" delete configmap radware-agentic-files --ignore-not-found >>"$LOG" 2>&1 || true
+      ;;
+  esac
+  remove_drop_in_files
+  local rc=0
+  wait_for_gateway "$START_TIMEOUT" uninstall || rc=$?
+  if [ "$rc" != 0 ]; then fail E635 "The gateway did not come back after the uninstall." "" "Please send the support file to Radware."; fi
+  case "$GW_KIND" in run) "$CTR" rm -f "$GW_NAME-radware-old" >/dev/null 2>&1 || true ;; esac
+  ROLLBACK=(); CHANGED="no"
+  ok "The gateway is back on your own configuration and answering"
+  step "Removing the files this installer added"
+  rm -rf "$HOME_DIR/key" "$HOME_DIR/runtime" "$HOME_DIR/manual" "$HOME_DIR/original" "$HOME_DIR/state.env"
+  if [ "$PURGE" = "yes" ]; then
+    purge_home "Removed the logs and backups too"
+  else
+    ok "Removed the key and the module. Logs and backups stay in $HOME_DIR (--purge removes them)"
+  fi
+}
+
+cmd_support(){
+  TOTAL_STEPS=1
+  step "Collecting support information"
+  check_machine || true
+  if [ -f "$HOME_DIR/state.env" ]; then load_state; else find_gateway || true; fi
+  local bundle; bundle="$(make_support_bundle none "support file requested" "")" || bundle=""
+  if [ -z "$bundle" ]; then printf 'Could not write the support file.\n' >&2; exit 1; fi
+  say "  Support file: $bundle"
+  say "  It holds no secrets. Send it to Radware."
+}
+
+acquire_lock(){
+  local lock="$HOME_DIR/.lock"
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s' "$$" > "$lock/pid"
+  else
+    local other; other="$(cat "$lock/pid" 2>/dev/null || true)"
+    if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then
+      fail E105 "Another run of this installer is active (process $other)." "" "Wait for it to finish."
+    fi
+    log "stale lock from $other taken over"
+    printf '%s' "$$" > "$lock/pid"
+  fi
+  LOCK_HELD="$lock"
+}
+
+release_lock(){ [ -n "${LOCK_HELD:-}" ] && rm -rf "$LOCK_HELD" 2>/dev/null || true; }
+
+main(){
+  parse_args "$@"
+  elevate_if_needed "$@"
+  if home_holds_our_files; then HOME_WAS_OURS="yes"; fi
+  init_logs
+  # A run that was killed leaves its private files behind: the env file of a container (secrets) and the old key.
+  rm -f "$HOME_DIR"/logs/*/.run-env "$HOME_DIR"/logs/*/.old-key "$HOME_DIR"/logs/*/.compose-hash-err 2>/dev/null || true
+  if command -v setsid >/dev/null 2>&1 && setsid -w true >/dev/null 2>&1; then SETSID=(setsid -w); fi
+  trap on_unexpected_error ERR
+  trap on_interrupt INT TERM
+  trap on_hangup HUP
+  trap 'release_lock; cleanup_canary; rm -f "$LOG_DIR/.helper-stderr" "$LOG_DIR/.run-env" "$LOG_DIR/.old-key" 2>/dev/null || true; if [ -n "$BACKUP_DIR" ]; then rm -rf "$BACKUP_DIR/previous"; fi' EXIT
+  case "$COMMAND" in
+    install) cmd_install ;;
+    check) cmd_check ;;
+    status) cmd_status ;;
+    test) cmd_test ;;
+    rotate-key) cmd_rotate_key ;;
+    uninstall) cmd_uninstall ;;
+    support) cmd_support ;;
+  esac
+}
+
+main "$@"
