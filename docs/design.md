@@ -89,7 +89,13 @@ in every API format, with no change to the applications. Settings: `user_fields`
 
 Tool checks of one session share a `ConversationID`, so the portal shows one Execution Timeline per session. The
 session comes from the header `x-radware-agentic-session-id` (or `x-opencode-session-id`, `x-session-id`) or from
-`litellm_session_id`. Each prompt check gets a conversation of its own: Radware out-of-path evaluated an identical
+`litellm_session_id`. When a client sends none, the module derives one per agent run (`run_session`, setting
+`group_runs`): a hash of the user, the run's first user message and its first tool call, which every later step of
+the run carries again (on the first step it is the call in the answer being checked). This matters because
+Behavioral Protection judges a tool call with the steps it already checked in that conversation: measured through a
+gateway on 2026-11-30, a hijacked agent run was stopped 4 of 4 times with a session and 0 of 2 without one before
+`group_runs`. Tool call ids are unique, so two runs never share a conversation; in a format without ids (Google)
+the first call's name and arguments stand in. Each prompt check gets a conversation of its own: Radware out-of-path evaluated an identical
 prompt once per ConversationID and allowed it after that (measured 2026-11-05), so a blocked prompt sent again would
 otherwise reach the model. `prompt_conversation_scope: session` restores the grouping, and the exposure.
 

@@ -31,7 +31,8 @@ block. On any failure it puts the gateway back as it was. Your LiteLLM configura
 
 The module is a LiteLLM guardrail (one Python file, LiteLLM's public API only, no extra packages). LiteLLM keeps
 calling your providers directly: Radware is not placed in the path to them, and your provider keys never leave the
-gateway.
+gateway. The steps of one agent run reach Radware as one conversation, from the application's session ID or, when it
+sends none, grouped by the module itself, so Behavioral Protection sees an attack that unfolds over several steps.
 
 ## Quick start
 

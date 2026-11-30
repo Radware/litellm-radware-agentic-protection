@@ -5,6 +5,11 @@
 First public release. One version number for the module, the installer and the pre-check.
 
 ### Added
+- **Agent runs without a session are grouped automatically** (`group_runs`, on by default). Radware's Behavioral
+  Protection judges a tool call together with the earlier steps of the same conversation. When a client sends no
+  session, the module now gives every step of one agent run the same conversation, known by the user, the run's
+  first message and its first tool call. Measured through a gateway: a hijacked agent run was stopped 4 of 4 times
+  with a session and 0 of 2 times without one before this change.
 - The installer asks, during a first install, what happens when Radware cannot answer: stop the request
   (recommended) or let it through with a warning in the gateway log. `--fail-mode` still sets it without a question,
   and a re-run keeps the choice in force.

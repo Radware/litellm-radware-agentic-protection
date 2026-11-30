@@ -120,14 +120,14 @@ and for your confirmation before it changes anything. It then:
 Radware Agentic AI Protection for LiteLLM - installer 0.5.0
 
 [1/7] Checking this machine
-  OK    Ubuntu 24.04.3 LTS, installer 0.5.0
+  OK    Ubuntu 24.04.5 LTS, installer 0.5.0
 
 [2/7] Finding the LiteLLM gateway
-  OK    litellm-litellm-1 (Docker Compose project litellm, service litellm), LiteLLM 1.110.4
+  OK    litellm-litellm-1 (Docker Compose project litellm, service litellm), LiteLLM 1.111.1
 
 [3/7] Checking the gateway
   OK    Configuration /app/config.yaml: 1 models, your file stays untouched
-  OK    The Radware module loads in this gateway (LiteLLM 1.110.4)
+  OK    The Radware module loads in this gateway (LiteLLM 1.111.1)
   OK    The gateway answers, and a normal model call works (gpt-4o-mini)
   Model routes in the gateway's log: /v1/chat/completions=5
   OK    Every model route in use is inspected by Radware, prompts and tool calls
@@ -356,11 +356,13 @@ The module names the user from the request, in this order:
 If the gateway uses a custom authentication module, have it fill in `user_email` on the key it returns: the
 portal then shows the user's email.
 
-A session groups the tool checks of one conversation into one entry in the portal. The module takes it from
-the header `x-radware-agentic-session-id`, `x-opencode-session-id` or `x-session-id`, or from
-`litellm_session_id` in the request. Each prompt check is an entry of its own, so a prompt that comes again is
-always evaluated again. Without a session, each model call is a separate entry, still checked, blocked and
-attributed to the user.
+A session groups the tool checks of one conversation into one entry in the portal, and it matters for agents:
+Radware's Behavioral Protection judges each tool call together with the earlier steps of the same session, which
+is how it recognizes an attack that unfolds over several steps. The module takes the session from the header
+`x-radware-agentic-session-id`, `x-opencode-session-id` or `x-session-id`, or from `litellm_session_id` in the
+request. When the application sends none, the module groups the steps of one agent run by itself, from the user,
+the run's first message and its first tool call, so agents are protected the same way with no change to them.
+Each prompt check is an entry of its own, so a prompt that comes again is always evaluated again.
 
 ## 9. Install by hand
 
@@ -398,7 +400,8 @@ guardrails:
       default_on: true
 ```
 
-**4. Set the key.** It asks for the key, hidden as you type, and saves it in `radware/agentic.key`:
+**4. Set the key.** It asks for the key, hidden as you type, and saves it in `radware/agentic.key`, readable only by
+the user your running gateway runs as:
 
 ```bash
 sudo bash radware/set-key.sh

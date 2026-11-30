@@ -79,6 +79,10 @@ declare -a COMPOSE=() COMPOSE_ARGS=() DECODED_ARGS=() SETSID=()
 
 if [ -t 1 ]; then c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_bad=$'\033[31m'; c_dim=$'\033[2m'; c_bold=$'\033[1m'; c_0=$'\033[0m'
 else c_ok=""; c_warn=""; c_bad=""; c_dim=""; c_bold=""; c_0=""; fi
+# Started on a terminal that is no longer one: the SSH connection dropped. A hung-up terminal answers every write with
+# an error, which must never cut a restore short (measured 2026-11-30: a status line after the drop ended the run).
+STDOUT_TTY="no"; if [ -t 1 ]; then STDOUT_TTY="yes"; fi
+terminal_gone(){ [ "$STDOUT_TTY" = "yes" ] && ! [ -t 1 ]; }
 
 # ------------------------------------------------------------------------------------- output and logging
 
@@ -202,8 +206,14 @@ fail(){
   # A gateway in a restart loop can look fine for a moment and die during any early check. Say that, not which check.
   case "$code" in E21*|E22*|E24*) stop_if_restart_loop ;; esac
   trap - ERR
-  # The restore must not be cut short by a second Ctrl+C or by the connection dropping.
+  # The restore must not be cut short by a second Ctrl+C, by the connection dropping, or by output that cannot be
+  # written any more: no errexit from here on, and with the terminal gone everything goes to the log.
   trap '' INT TERM HUP
+  set +e
+  if terminal_gone; then
+    exec >>"${LOG:-/dev/null}" 2>&1 </dev/null
+    c_ok=""; c_warn=""; c_bad=""; c_dim=""; c_bold=""; c_0=""
+  fi
   log "FAIL $code step='$CURRENT_STEP' what='$what' why='$why'"
   run_rollback
   cleanup_canary
@@ -228,6 +238,8 @@ on_unexpected_error(){
   trap - ERR
   for i in "${!FUNCNAME[@]}"; do stack+="${FUNCNAME[$i]}:${BASH_LINENO[$i]:-?} "; done
   log "UNEXPECTED rc=$rc line=$line function=$func command=$command stack=$stack"
+  # A write to a terminal that hung up fails before the hangup trap gets its turn: it is the hangup, not a defect.
+  if terminal_gone; then on_hangup; fi
   fail E999 "The installer stopped on an unexpected error while: $CURRENT_STEP" \
     "This is a defect in the installer, not in your environment: command '$(redact_text "$command")' failed with code $rc at line $line in $func." \
     "Please send the support file to Radware."

@@ -1,0 +1,70 @@
+# Validation
+
+Every release is proven before it ships: unit tests on many LiteLLM versions, the installer on every deployment shape
+and failure case, clean machines that follow the customer guide word for word, and live checks against the Radware
+service whose Event IDs are then found in the Radware portal. This page records the round for **0.5.0**
+(2026-11-30). Test agents are called agent A and agent B; Event IDs are shown by their number and suffix.
+
+## Summary
+
+| Area | What ran | Result |
+|---|---|---|
+| Module unit tests | 65 tests on 12 LiteLLM versions: 1.74.9, 1.79.0, 1.80.9, 1.83.9, 1.90.1, 1.98.0, 1.104.0, 1.106.6, 1.108.21, 1.109.5, 1.110.4, 1.111.1, and on Python 3.13 | All pass (4 tests of LiteLLM's newer guardrail interface skip below 1.83) |
+| Gateway version matrix | The module behind LiteLLM on the same 12 versions: blocks on chat, streamed chat, Responses (plain and streamed), Anthropic and Google formats; tool checks; WebSocket mode closed | As documented in the customer guide, on every version |
+| Installer, real terminal | Hidden key input, wrong keys, the fail-mode question (Enter, a wrong answer, 2), decline, stored key, rotation prompt, script on stdin, gateway menu | @@PTY@@ |
+| Installer, 14 deployment shapes | Compose (folder and file), `docker run` (file, environment), baked image, non-root, workers, a busy gateway, no config, host network, master key in the config, LiteLLM's own database image, read-only file system, Podman. Each: install, protection from outside on every API format, re-run, status, test, rotate-key under traffic, support file, uninstall, purge | 478 pass, 0 fail |
+| Installer, failure cases | 66 cases: bad and refused keys, Radware errors and outages, interrupted and killed runs (Ctrl+C, a hang-up, kill -9), drift between Compose files and the running container, proxies and TLS inspection, SELinux, persist-in round trips, several gateways, a renamed image, Windows line endings, systemd-started Compose | @@FAILURES@@ |
+| Installer, hosts | A systemd service and a process started by hand | @@HOST@@ |
+| Installer, Kubernetes | kind with plain manifests and LiteLLM's official Helm chart, rolling updates, replicas, rotation | 71 pass, 0 fail |
+| Pre-check | Every deployment shape: read-only, no model call, a report with no secret, prompt or user name | @@PRECHECK@@ |
+| Clean machines | The customer guide, sections 2 to 6, as the normal sudo user: Ubuntu 24.04.5 (Docker 29.1, Compose 2.40) and Red Hat Enterprise Linux 9.6 with SELinux enforcing (Docker CE 29.10, Compose 5.8), LiteLLM 1.111.1 from its official image (non-root) | Every guide step passes on both; 0 SELinux denials; final build 21 of 21 |
+| Live checks with Radware | Through the protected gateway with the OpenAI client library: benign prompt answered; prompt injection blocked (plain, streamed, as the third turn of a conversation); HAP blocked; credit card blocked; a benign tool call allowed; an agent run hijacked by an injected ticket stopped by Behavioral Protection before its exfiltration call | All pass on both machines |
+| Behavioral, run by run | The hijacked agent run, one model answer at a time through the gateway, with and without a session header | With a session 7 of 7 stopped; without one 3 of 3 stopped (0 of 2 before run grouping) |
+| Key rotation | `rotate-key` from agent A to agent B and back, proven by the agent in the Event IDs, no restart; a refused key changes nothing | Pass on both machines and in the hand-made kit |
+| Fail modes | A Radware that never answers: close stops the request after the 20-second timeout, open answers after it with a warning line in the gateway log; `--fail-mode` switches it | Pass (20 s and 21 s measured) |
+| Hand-made install | Customer guide section 9, step by step: download and checksums, mounts, guardrail block, key before deploy (handed to the gateway's non-root user), `--check`, a test prompt blocked, rotation A to B to A, a refused key, endpoint show and a refused endpoint, fail close and open, undo | 22 pass, 0 fail |
+| CI install cycle | `tests/e2e/install-cycle.sh` on a clean machine, as CI runs it | 20 pass, 0 fail |
+| Portal | Every Event ID from the live checks found in Security Events, with the agent, user name, module and action | 55 of 55 found |
+
+## Environments
+
+| | |
+|---|---|
+| Lab host | Ubuntu 22.04.5, Docker, Podman, kind, LiteLLM images 1.106.5 (shapes) and 1.110.4 (LiteLLM's database image) |
+| Clean machines | Ubuntu 24.04.5 LTS and Red Hat Enterprise Linux 9.6, fresh cloud instances, each with only Docker and Compose added from its own or Docker's repository |
+| Radware | The EU deployment, `https://api-agentic-eu.radwarecloud.com`. Agent A: Homegrown, out-of-path, Behavior Data Leakage Prevention in Block and Report; guardrails Prompt Injection, HAP, Brand Protection, Sensitive Business Data and File Control in Block and Report, PII (credit card) in Block and Report for the PII check |
+
+## Event IDs found in the portal
+
+| Check | Module | Event IDs |
+|---|---|---|
+| Installer test prompts | AI Guardrails, Prompt Injection | 1796043000-5ybduz, 1796043131-802441, 1796047816-sn5jw6 |
+| Prompt injection, plain, streamed and as the third turn | AI Guardrails, Prompt Injection | 1796043142-i479g8, 1796043142-l0y3r5, 1796043142-ufxay7, 1796047834-3aripm |
+| HAP | AI Guardrails, Toxic Content | 1796043143-zuvvdw, 1796043595-jf7v1p, 1796047835-zsbbny |
+| Credit card | AI Guardrails, Sensitive Data Exposure | 1796043144-n8ro2k, 1796043576-8bfnwr |
+| Hijacked agent run, with a session | Behavioral Protection, Indirect Prompt Injection (tool `shell`) | 1796043590-rqj4zv, 1796043609-wk6x63, 1796047857-ka5hf4, 1796048238-owpdk3 |
+| Hijacked agent run, without a session | Behavioral Protection, Indirect Prompt Injection (tool `shell`) | 1796048298-j4nea4, 1796048327-bngnhw, 1796048356-llaxa0 |
+| Rotation to agent B | AI Guardrails (agent B) | 1796043019-d7myyo, 1796043147-dt3pf9, 1796044182-52c9ax, 1796047859-j6mr54 |
+
+Each was found under the expected agent, with the user name the request carried (for example
+`release-validation@example.com`) and the action Block and Report.
+
+## What this round found and fixed
+
+- **Behavioral Protection and agents without a session.** Radware judges a tool call together with the steps it
+  already checked in the same conversation. A client that sends no session made every model call a conversation of
+  its own, and the hijacked run went through (0 of 2). The module now groups the steps of a run by itself
+  (`group_runs`), and the same run is stopped (3 of 3).
+- **The fail-mode question** looped on Enter: a variable name collided with one inside the prompt helper. Found by the
+  real-terminal test, fixed before release.
+- **A connection that drops at an unlucky moment** could leave the gateway changed: a status line written to the
+  hung-up terminal ended the run before the restore. The installer now treats a write to a hung-up terminal as the
+  hang-up it is, and the restore can no longer be cut short by output.
+- **LiteLLM's image runs as a non-root user since 1.111.** The hand-made kit gives the key file to the gateway's user,
+  also when the key is set before the first deploy.
+
+## Earlier rounds
+
+The installer and module were validated in rounds from 2026-10-28 to 2026-11-18 during customer proofs of concept,
+including real Red Hat machines with SELinux, Kubernetes, a version matrix from LiteLLM 1.74, and live traffic of a
+production gateway. This round repeats the full set on the release build.

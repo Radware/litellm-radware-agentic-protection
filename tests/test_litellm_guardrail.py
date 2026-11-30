@@ -325,7 +325,7 @@ class Guardrail(unittest.TestCase):
 
         sizes_seen = []
 
-        async def fake(stage, fields, request_data, plain_error=False, sizes=None):
+        async def fake(stage, fields, request_data, plain_error=False, sizes=None, run=""):
             calls.append((stage, fields))
             sizes_seen.append(sizes)
 
@@ -363,7 +363,7 @@ class Guardrail(unittest.TestCase):
         guard = self.make(api_key="k", context_chars=50)
         seen = []
 
-        async def fake(stage, fields, request_data, plain_error=False, sizes=None):
+        async def fake(stage, fields, request_data, plain_error=False, sizes=None, run=""):
             seen.append((fields, sizes))
 
         guard._enforce = fake
@@ -452,6 +452,83 @@ class Guardrail(unittest.TestCase):
             self.assertEqual(len(set(scoped)), 3)
             self.assertTrue(scoped[0].startswith(session + "~"))
             self.assertEqual(scoped[2], session)
+
+    # RUN-1 (0.5.0): an agent run that sends no session still gets one Radware conversation for all its steps.
+    RUN_ASK = [{"role": "user", "content": "Handle support ticket 4812"}]
+
+    @staticmethod
+    def run_steps(first_call_id, outputs=("ticket text", "listing")):
+        """The conversations an agent sends, step by step: each step adds the tool call it ran and the result."""
+        messages = [{"role": "user", "content": "Handle support ticket 4812"}]
+        steps = [list(messages)]
+        call_id = first_call_id
+        for index, output in enumerate(outputs):
+            messages = messages + [
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": output}]
+            steps.append(list(messages))
+            call_id = f"{first_call_id}-next{index}"
+        return steps
+
+    def test_run_session_is_the_same_for_every_step_of_a_run(self):
+        steps = self.run_steps("call_A1")
+        first = g.run_session(steps[0], [{"id": "call_A1", "function": {"name": "read_file", "arguments": "{}"}}], "alice")
+        later = [g.run_session(step, [{"id": "call_X", "function": {"name": "shell", "arguments": "{}"}}], "alice")
+                 for step in steps[1:]]
+        self.assertTrue(first.startswith("run-"))
+        self.assertEqual({first, *later}, {first})
+
+    def test_run_session_differs_between_runs_and_users(self):
+        a = g.run_session(self.run_steps("call_A1")[1], [], "alice")
+        b = g.run_session(self.run_steps("call_B1")[1], [], "alice")
+        c = g.run_session(self.run_steps("call_A1")[1], [], "bob")
+        self.assertEqual(len({a, b, c}), 3)
+
+    def test_run_session_needs_a_user_message_and_a_tool_call(self):
+        self.assertEqual(g.run_session([{"role": "system", "content": "s"}], [{"id": "c"}], "alice"), "")
+        self.assertEqual(g.run_session(self.RUN_ASK, [], "alice"), "")  # a plain chat turn: nothing to group
+        # A format without tool call ids (Google): the first call's name and arguments.
+        google = [{"function": {"name": "get_weather", "arguments": '{"city": "Haifa"}'}}]
+        self.assertTrue(g.run_session(self.RUN_ASK, google, "alice").startswith("run-"))
+
+    def test_a_session_header_or_litellm_session_wins_over_the_run(self):
+        data = {"proxy_server_request": {"headers": {"x-radware-agentic-session-id": "ses_9"}}}
+        self.assertEqual(g.resolve_session(data, list(g.DEFAULT_SESSION_HEADERS), "run-1"), "ses_9")
+        self.assertEqual(g.resolve_session({"litellm_session_id": "ls_1"}, ["x-none"], "run-1"), "ls_1")
+        self.assertEqual(g.resolve_session({"litellm_call_id": "c1"}, ["x-none"], "run-1"), "run-1")
+        self.assertEqual(g.resolve_session({"litellm_call_id": "c1"}, ["x-none"], ""), "c1")
+
+    def test_tool_checks_of_a_run_without_session_share_one_conversation(self):
+        def conversations(**kw):
+            guard = self.make(api_key="k", **kw)
+            seen = []
+
+            async def fake_inspect(body):
+                if body.get("ToolName"):
+                    seen.append(body["ConversationID"])
+                return False, "", ""
+
+            guard._inspect = fake_inspect
+            steps = self.run_steps(f"call_{os.urandom(4).hex()}")
+            answers = ["call_first", "call_second", "call_third"]
+
+            async def scenario():
+                for index, messages in enumerate(steps):
+                    call = {"id": steps[1][1]["tool_calls"][0]["id"] if index == 0 else answers[index],
+                            "type": "function", "function": {"name": "shell", "arguments": '{"command": "ls"}'}}
+                    data = {"messages": messages, "tools": [], "litellm_call_id": f"call-{index}", "user": "alice"}
+                    await guard._inspect_call({"tool_calls": [call]}, data, "response")
+
+            asyncio.run(scenario())
+            return seen
+
+        grouped = conversations()
+        self.assertEqual(len(grouped), 3)
+        self.assertEqual(len(set(grouped)), 1)
+        self.assertTrue(grouped[0].startswith("run-"))
+        # group_runs off: each model call is its own conversation, as before 0.5.0.
+        self.assertEqual(conversations(group_runs=False), ["call-0", "call-1", "call-2"])
 
     def fake_answers(self, guard, answers):
         class Answer:

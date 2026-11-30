@@ -24,6 +24,7 @@ guardrails:
 #   on_block: message          # message = a normal reply with the block notice and Event ID; error = HTTP 400
 #   user_fields: [...]         # where the portal's User Name comes from, first match wins (see the guide)
 #   session_headers: [...]     # request headers that group a conversation in the portal
+#   group_runs: true           # without a session, the steps of one agent run share one Radware conversation
 #   context_chars: 30000       # how much of the conversation goes with each tool check
 #   proxy_url: ""              # a proxy for the calls to Radware only
 #   ca_file: ""                # a CA certificate for the calls to Radware only

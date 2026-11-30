@@ -468,12 +468,60 @@ def resolve_identity(request_data: dict, fields: list[str], fallback: str) -> tu
     return fallback, "fallback"
 
 
-def resolve_session(request_data: dict, header_names: list[str]) -> str:
+def resolve_session(request_data: dict, header_names: list[str], run: str = "") -> str:
+    """A session header first, then LiteLLM's own session id, then the agent run (run_session), then the call."""
     headers = _headers(request_data)
     for name in header_names:
         if headers.get(name.lower()):
             return str(headers[name.lower()])
-    return get_session_id_from_request_data(request_data) or str(request_data.get("litellm_call_id") or "") or uuid.uuid4().hex
+    return (get_session_id_from_request_data(request_data) or run or str(request_data.get("litellm_call_id") or "")
+            or uuid.uuid4().hex)
+
+
+def _call_anchor(call: Any) -> str:
+    """What identifies one tool call of a run: its id, or, in a format that has none (Google), its name and arguments."""
+    for key in ("id", "call_id", "tool_call_id"):
+        value = call.get(key) if isinstance(call, dict) else getattr(call, key, None)
+        if value:
+            return str(value)
+    name, args = tool_call_parts(call)
+    return f"{name}:{json.dumps(args, sort_keys=True)}" if name else ""
+
+
+def run_session(messages: list, response_calls: Any, user: str) -> str:
+    """RUN-1 (0.5.0): one Radware conversation per agent run when the client sends no session.
+
+    Radware's Behavioral Protection judges a tool call together with the steps it already checked in the same
+    ConversationID (2026-11-19: 10 of 10 blocked step by step, 0 of 10 when the whole history came in one check of a new
+    conversation; 2026-11-30 through a gateway: 4 of 4 with a session, 0 of 2 without). Without a session every model
+    call was a conversation of its own, so a multi-step attack was never seen as one. A run is known by its user, its
+    first user message and its first tool call, which every later step of the run carries again: on the run's first
+    step that call is in the model's answer being checked. Tool call ids are unique, so two runs never share one."""
+    first_user = ""
+    for message in messages or []:
+        if isinstance(message, dict) and message.get("role") == "user":
+            first_user = message_text(message).strip()
+            if first_user:
+                break
+    if not first_user:
+        return ""
+    anchor = ""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            anchor = _call_anchor(message["tool_calls"][0])
+        elif message.get("role") == "tool" and message.get("tool_call_id"):
+            anchor = str(message["tool_call_id"])
+        if anchor:
+            break
+    if not anchor:
+        calls = list(response_calls or [])
+        anchor = _call_anchor(calls[0]) if calls else ""
+    if not anchor:
+        return ""
+    digest = hashlib.sha256("\n".join((user or "", first_user, anchor)).encode("utf-8", "replace")).hexdigest()[:24]
+    return f"run-{digest}"
 
 
 def with_key_identity(data: dict, key: Any) -> dict:
@@ -973,6 +1021,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         max_retries: Optional[int] = None,
         prompt_conversation_scope: Optional[str] = None,
         stats_minutes: Optional[float] = None,
+        group_runs: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
         settings = load_settings()
@@ -1026,6 +1075,8 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         self.ca_file = pick(ca_file, "ca_file", "RADWARE_CA_FILE", "")
         self.max_retries = max(0, int(pick(max_retries, "max_retries", "", 2)))
         self.call_scoped_prompts = str(pick(prompt_conversation_scope, "prompt_conversation_scope", "", "call")).lower() != "session"
+        # RUN-1: the steps of an agent run that sends no session share one Radware conversation (run_session).
+        self.group_runs = truthy(pick(group_runs, "group_runs", "", True))
         # STATS-1: a summary line per stage in the gateway's log every this many minutes (0 = off).
         self.stats = CheckStats(float(pick(stats_minutes, "stats_minutes", "RADWARE_STATS_MINUTES", 10)))
         allow_responses_websocket = pick(allow_responses_websocket, "allow_responses_websocket", "", False)
@@ -1239,9 +1290,9 @@ class RadwareAgenticGuardrail(CustomGuardrail):
             pass
 
     async def _enforce(self, stage: str, fields: dict, request_data: dict, plain_error: bool = False,
-                       sizes: Optional[dict] = None) -> None:
+                       sizes: Optional[dict] = None, run: str = "") -> None:
         user, user_source = resolve_identity(request_data, self.user_fields, self.user_fallback)
-        session = resolve_session(request_data, self.session_headers)
+        session = resolve_session(request_data, self.session_headers, run)
         meta = {"stage": stage, "user": user, "userSource": user_source, "session": session,
                 "model": request_data.get("model"), "tool": fields.get("ToolName"), **(sizes or {})}
         started = time.monotonic()
@@ -1301,6 +1352,10 @@ class RadwareAgenticGuardrail(CustomGuardrail):
     async def _inspect_call(self, inputs: dict, request_data: dict, input_type: str, call_type: Any = None, plain_error: bool = False) -> None:
         messages = request_messages(request_data, inputs)
         api = _api_shape(request_data)
+        run = ""
+        if self.group_runs:
+            run = run_session(messages, inputs.get("tool_calls") if input_type != "request" else None,
+                              resolve_identity(request_data, self.user_fields, self.user_fallback)[0])
         if self.diagnostics_payload:
             self._log({"stage": "hook", "inputType": input_type, "api": api,
                        "stream": request_data.get("stream"), "toolCalls": len(inputs.get("tool_calls") or [])})
@@ -1328,7 +1383,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                         fields["UserContext"] = context
                 sizes = {"conversationChars": len(full), "contextChars": len(fields.get("UserContext", "")),
                          "promptChars": len(prompt)}
-                await self._enforce("prompt", fields, request_data, plain_error, sizes)
+                await self._enforce("prompt", fields, request_data, plain_error, sizes, run)
             return
 
         # Response: each tool call the model asks for, before the caller runs it.
@@ -1352,7 +1407,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                 fields["UserContext"] = context
             sizes = {"conversationChars": len(full), "contextChars": len(fields.get("UserContext", "")),
                      "promptChars": len(fields["UserPrompt"])}
-            await self._enforce("tool", fields, request_data, plain_error, sizes)
+            await self._enforce("tool", fields, request_data, plain_error, sizes, run)
 
     async def _apply_unified(self, inputs: Any, request_data: dict, input_type: str, logging_obj: Any = None) -> Any:
         # The rest of the routes go through OtherRoutes, which sees them whole.

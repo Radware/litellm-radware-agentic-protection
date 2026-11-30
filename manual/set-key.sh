@@ -162,7 +162,8 @@ if [ "$mode" = "check" ]; then
   [ -s "$dir/agentic.key" ] || { echo "There is no key in $dir/agentic.key yet. Run: sudo bash $dir/set-key.sh"; exit 1; }
   mounted || { echo "No running gateway mounts this folder at /etc/radware-agentic. Start it (for example docker compose up -d) first."; exit 1; }
   # The module runs as the gateway's user: a key saved before the gateway ran may belong to root only.
-  if ! "$ctr" exec "$gateway" test -r /etc/radware-agentic/agentic.key 2>/dev/null; then
+  # Python, which every LiteLLM image has: the official image has no standalone test command.
+  if ! "$ctr" exec "$gateway" python -c "open('/etc/radware-agentic/agentic.key').read()" >/dev/null 2>&1; then
     uid="$("$ctr" exec "$gateway" id -u 2>/dev/null | tr -d '[:space:]')"
     case "$uid" in
       ''|*[!0-9]*) echo "The gateway's user cannot read the key file, and its user id is unknown. Make $dir/agentic.key readable by it."; exit 1 ;;
@@ -178,12 +179,29 @@ key="$(printf '%s' "$key" | tr -d '[:space:]')"
 umask 077
 new="$dir/agentic.key.new"
 printf '%s\n' "$key" > "$new"; unset key
-# The key file belongs to the user the gateway runs as (root in LiteLLM's image), read-only for it: a non-root gateway
+# The key file belongs to the user the gateway runs as (uid 65532 in LiteLLM's image since 1.111), read-only for it: a non-root gateway
 # could not read a root-only file. The same owner as the key in use, or as the running gateway's user.
-owner=""
+owner=""; owner_from=""
 if [ -f "$dir/agentic.key" ]; then owner="$(stat -c '%u' "$dir/agentic.key" 2>/dev/null)"; fi
-if mounted; then owner="$("$ctr" exec "$gateway" id -u 2>/dev/null | tr -d '[:space:]')"; fi
-case "$owner" in ''|*[!0-9]*) owner="" ;; esac
+if mounted; then
+  owner="$("$ctr" exec "$gateway" id -u 2>/dev/null | tr -d '[:space:]')"
+elif [ ! -f "$dir/agentic.key" ]; then
+  # Before the first deploy no gateway mounts this folder yet. The LiteLLM gateway that runs now, when there is exactly
+  # one, is the one that will: its user gets the key, so the module can read it from the first request after the deploy.
+  running=""
+  for id in $("$ctr" ps -q 2>/dev/null); do
+    case "$("$ctr" inspect -f '{{.Config.Image}} {{join .Config.Cmd " "}} {{join .Config.Entrypoint " "}}' "$id" 2>/dev/null)" in
+      *litellm*) running="$running $id" ;;
+    esac
+  done
+  # shellcheck disable=SC2086
+  set -- $running
+  if [ $# -eq 1 ]; then
+    owner="$("$ctr" exec "$1" id -u 2>/dev/null | tr -d '[:space:]')"
+    owner_from="$("$ctr" inspect -f '{{.Name}}' "$1" 2>/dev/null | sed 's#^/##')"
+  fi
+fi
+case "$owner" in ''|*[!0-9]*) owner=""; owner_from="" ;; esac
 if [ -n "$owner" ]; then chown "$owner" "$new" 2>/dev/null || true; fi
 chmod 400 "$new"
 if [ "$verify" = "yes" ] && mounted; then
@@ -198,7 +216,8 @@ if [ "$verify" = "yes" ] && mounted; then
   echo "$result It is in use from the next request; no restart is needed."
 elif [ "$verify" = "yes" ]; then
   mv -f "$new" "$dir/agentic.key"
-  echo "Key saved. The gateway does not run with this folder yet; after the deploy, check it: sudo bash $dir/set-key.sh --check"
+  if [ -n "$owner_from" ]; then echo "Key saved, readable by uid $owner, the user $owner_from runs as."; else echo "Key saved."; fi
+  echo "The gateway does not run with this folder yet; after the deploy, check it: sudo bash $dir/set-key.sh --check"
 else
   mv -f "$new" "$dir/agentic.key"
   echo "Key saved without a check."
