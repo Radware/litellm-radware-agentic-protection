@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.1] - 2026-12-02
+
+### Fixed
+- **A tool result that Radware blocks no longer blocks every later step of the session.** Before, the request that
+  brought a tool result to the model was not checked, and every later check carried it in the conversation context.
+  With a guardrail such as Credential & API Keys on Block and Report, a file with a password that an agent read
+  reached the model unchecked, and then every prompt and tool call of the session was blocked, a user's "hi"
+  included, because clients send the whole history to the model with every call.
+
+### Added
+- **Tool results are checked the first time they reach the gateway**, before the model gets them (one check per
+  agent step that brings new tool results).
+- **Blocked content is withheld, not the whole request.** A tool result, a user's message or a model reply that
+  Radware blocks is replaced, in that request and in every later one of the session, by a notice with the Event ID.
+  The model never gets the content, later checks carry the notice, and the session goes on. A session that already
+  carries blocked content recovers on its next call after the upgrade.
+
+### Changed
+- Prompt verdicts kept by 0.5.0 and earlier are not reused, since some were judged with history that is now withheld.
+
 ## [0.5.0] - 2026-11-30
 
 First public release. One version number for the module, the installer and the pre-check.

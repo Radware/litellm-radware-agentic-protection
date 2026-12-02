@@ -99,6 +99,46 @@ the first call's name and arguments stand in. Each prompt check gets a conversat
 prompt once per ConversationID and allowed it after that (measured 2026-11-05), so a blocked prompt sent again would
 otherwise reach the model. `prompt_conversation_scope: session` restores the grouping, and the exposure.
 
+## Blocked content in the history (WITHHOLD-1, 0.5.1)
+
+Chat clients and agents keep the conversation and send all of it to the model with every call. Before 0.5.1 the
+module checked only a new user prompt and the tool calls in the model's answer. A request that brought tool results
+to the model was not checked, and every later check carried the conversation, tool results included, as
+`UserContext`. Measured on 2026-12-02 on a customer gateway with Credential & API Keys on Block and Report: an agent
+read a script that held a database password, the model received it unchecked, and from then on every prompt and
+tool call of the session was blocked, a user's "hi" included, because the history held the password. Each of those
+blocks was right about its request (the client would have sent the password to the model again), but stopping the
+request could never end: the user cannot remove a tool result from the client's history.
+
+So each piece of a conversation (a tool result, the text of a user or assistant message) is checked once, when it
+first reaches the gateway, and a piece Radware blocks is withheld:
+
+- **The history check.** A request that carries pieces this process has not seen sends them to Radware first, as
+  `UserContext`, with `UserPrompt` "Tool results returned to the agent: <tool names>" and a `ConversationID` of its
+  own (`<session>~h<random>`), so it never mixes with the session's steps that Behavioral Protection reads. Pieces go
+  in batches of at most `context_chars`; a longer piece goes in overlapping parts, so a secret on a part boundary is
+  still seen. A blocked batch is split until the blocked pieces are known; pieces blocked only together are all
+  withheld. In a running session the only new pieces are the latest tool results, so this is one check per agent
+  step; a model reply is left to the prompt check that carries it anyway, so a user's prompt costs no extra check.
+- **Withholding.** A blocked piece is replaced in the request itself, in that request's API format (a tool message, a
+  `tool_result` block, a `function_call_output`, a Google `functionResponse`, message text), by a notice with the Event
+  ID. LiteLLM writes the texts it handed the guardrail back into the request after the guardrail returns, so those
+  texts get the notice too, and the OtherRoutes hook applies known notices again whichever hook runs last. The model
+  never gets the content, later checks carry the notice, and the session goes on.
+- **Memory.** Verdicts are kept per session (else per user) by the sha256 of the text, in the process: a block for 24
+  hours, an allow for one hour, so a policy change reaches the history soon. A piece the process does not know (after
+  a restart, on another worker or replica) is checked again, which is always safe. Each session checks the content it
+  carries, so the portal records a blocked file once per session, under that session's user.
+- **A prompt blocked by its history.** If a prompt check that carried history is blocked, the prompt is checked alone;
+  if Radware allows it alone, the pieces in its context are checked, the blocked ones withheld, and the prompt checked
+  again with the notice. This covers a model reply that repeated a secret. A prompt Radware blocks on its own is
+  stopped as before and withheld from later requests, since clients keep it in their history.
+- **Measured** (2026-12-02, real Radware EU, Credential & API Keys on Block): before, on LiteLLM 1.104, the password
+  reached the model and every later "hi" was blocked, on chat, Responses, `/openai/v1/responses`, Anthropic Messages and
+  Google. After, on 1.104 and 1.111.1, every format: the model got the notice, nothing was blocked for the user, and
+  each block was found in the portal (AI Guardrails, Secret Key Exposure, on the Tool Output step). A session that
+  already carried the file when the gateway started recovered on its next prompt.
+
 ## Key handling and rotation
 
 - The key lives in a file (`api_key_file`), read on every call. Replacing the file rotates the key with no restart.

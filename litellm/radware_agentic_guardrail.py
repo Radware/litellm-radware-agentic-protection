@@ -44,7 +44,7 @@ except ImportError:  # older LiteLLM versions
         value = request_data.get("litellm_session_id") or metadata.get("session_id")
         return str(value) if value else None
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 DEFAULT_API_BASE = "https://api-agentic-eu.radwarecloud.com"
 DIGESTER_PATH = "/llmp/digester/agentic-api"
@@ -76,6 +76,8 @@ RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 # the fallback for this long, then the main deployment is asked first again. When Radware moves the
 # account (and its keys) to the main deployment, the guardrail follows within this time with no change.
 PRIMARY_RECHECK_SECONDS = 60.0
+# WITHHOLD-1: history checks one process sends to Radware at the same time (the rest wait their turn).
+HISTORY_CHECKS_AT_ONCE = 8
 
 
 class InspectionError(Exception):
@@ -537,6 +539,204 @@ def block_message(stage: str, event_id: str) -> str:
     return f"Blocked by Radware Agentic AI Protection: this {what} was stopped. Event ID: {event_id or 'not returned'}"
 
 
+# ---------------------------------------------------------------- WITHHOLD-1 (0.5.1): blocked content in the history
+#
+# Measured 2026-12-02 on a customer gateway with Credential & API Keys on Block and Report: an agent read a script that
+# held a database password. The request that carried the file to the model was not checked (only a new user prompt was),
+# and every later check sent the conversation, file included, as UserContext, so Radware blocked every later prompt and
+# tool call of the session: a user wrote "hi" and was blocked, in 4 sessions. Each block was right about its request, since
+# the client sends the whole history to the model again on every call, but stopping the request could never end: the
+# client keeps the tool result in its history and the user cannot remove it.
+#
+# So each piece of a conversation (a tool result, the text of a message) is checked once, when it first reaches the
+# gateway, and a piece Radware blocks is withheld: in that request and in every later one, the model gets a short notice
+# in its place, and later checks carry the notice too. The model never receives the blocked content, the portal records
+# the block where the content entered, and the session goes on.
+
+WITHHELD_PREFIX = "[Radware Agentic AI Protection withheld this "
+
+
+def withheld_notice(kind: str, event_id: str) -> str:
+    what = "tool result" if kind == "tool" else "message"
+    reference = f" (Event ID {event_id})" if event_id else ""
+    return f"{WITHHELD_PREFIX}{what}: the security policy blocked its content{reference}. The content was not sent to the model.]"
+
+
+def _set_text_parts(parts: list, notice: str) -> list:
+    """Every text part of a content list becomes the notice; images and other parts stay, and so do the positions, which
+    LiteLLM's own write-back of guardrail texts relies on. Returns (old, new) for each changed text."""
+    changed = []
+    for part in parts:
+        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"] != notice:
+            changed.append((part["text"], notice))
+            part["text"] = notice
+    return changed
+
+
+def _set_field(holder: dict, field: str, notice: str) -> list:
+    value = holder.get(field)
+    if isinstance(value, list):
+        return _set_text_parts(value, notice)
+    holder[field] = notice
+    return [(value, notice)] if isinstance(value, str) and value != notice else []
+
+
+class Piece:
+    """One piece of a conversation as it sits in the raw request: a tool result, or the text of a user or assistant
+    message. `put` writes a notice in its place in the request itself, in that request's API format."""
+
+    __slots__ = ("kind", "name", "text", "put", "last", "withheld")
+
+    def __init__(self, kind: str, name: str, text: str, put: Any, last: bool = False) -> None:
+        self.kind, self.name, self.text, self.put, self.last, self.withheld = kind, name, text, put, last, False
+
+    def line(self) -> str:
+        """The layout conversation_text gives it, so a check carries what later checks would carry."""
+        if self.kind == "tool":
+            return f"tool {self.name or 'result'} returned: {normalize_tool_output(self.text)}"
+        return f"{self.kind}: {self.text}"
+
+
+def _message_pieces(messages: list) -> list:
+    """Chat Completions and Anthropic Messages: tool messages, tool_result blocks and the text of user and assistant
+    messages."""
+    pieces: list = []
+    names: dict = {}
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        last = index == len(messages) - 1
+        role = message.get("role")
+        content = message.get("content")
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+            if call_id:
+                names[str(call_id)] = tool_call_parts(call)[0]
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id"):
+                    names[str(block["id"])] = str(block.get("name") or "")
+        if role in ("tool", "function"):
+            name = message.get("name") or names.get(str(message.get("tool_call_id")), "")
+            pieces.append(Piece("tool", str(name or ""), message_text(message), lambda n, m=message: _set_field(m, "content", n), last))
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        if isinstance(content, str):
+            if content:
+                pieces.append(Piece(role, "", content, lambda n, m=message: _set_field(m, "content", n), last))
+            continue
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                pieces.append(Piece("tool", names.get(str(block.get("tool_use_id")), ""), _responses_text(block.get("content")),
+                                    lambda n, b=block: _set_field(b, "content", n), last))
+        text = message_text(message)
+        if text:
+            pieces.append(Piece(role, "", text, lambda n, c=content: _set_text_parts(c, n), last))
+    return pieces
+
+
+def _responses_pieces(items: Any) -> list:
+    """Responses API input: function_call_output items and the text of user and assistant message items. A string
+    input is the prompt itself."""
+    pieces: list = []
+    names: dict = {}
+    if not isinstance(items, list):
+        return pieces
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        last = index == len(items) - 1
+        kind = item.get("type")
+        if kind in ("function_call", "custom_tool_call"):
+            names[str(item.get("call_id") or item.get("id"))] = str(item.get("name") or "")
+            continue
+        if kind in ("function_call_output", "custom_tool_call_output"):
+            output = item.get("output")
+            text = output if isinstance(output, str) else (_responses_text(output) or json.dumps(output, ensure_ascii=False))
+            pieces.append(Piece("tool", names.get(str(item.get("call_id")), ""), text, lambda n, i=item: _set_field(i, "output", n), last))
+            continue
+        role = item.get("role")
+        if role in ("user", "assistant"):
+            text = _responses_text(item.get("content"))
+            if text:
+                pieces.append(Piece(role, "", text, lambda n, i=item: _set_field(i, "content", n), last))
+    return pieces
+
+
+def _google_pieces(contents: Any) -> list:
+    """Google generateContent: functionResponse parts and the text parts of user and model turns."""
+    pieces: list = []
+    items = [contents] if isinstance(contents, dict) else contents if isinstance(contents, list) else []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get("parts"), list):
+            continue
+        last = index == len(items) - 1
+        role = "assistant" if item.get("role") == "model" else (item.get("role") or "user")
+        for part in item["parts"]:
+            result = (part.get("functionResponse") or part.get("function_response")) if isinstance(part, dict) else None
+            if isinstance(result, dict):
+                def put(notice: str, r: dict = result) -> list:
+                    old = json.dumps(r.get("response"), ensure_ascii=False)
+                    r["response"] = {"result": notice}
+                    return [(old, notice)]
+                pieces.append(Piece("tool", str(result.get("name") or ""), json.dumps(result.get("response"), ensure_ascii=False), put, last))
+        text = "\n".join(p["text"] for p in item["parts"] if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"])
+        if text and role in ("user", "assistant"):
+            pieces.append(Piece(role, "", text, lambda n, ps=item["parts"]: _set_text_parts(ps, n), last))
+    return pieces
+
+
+def conversation_pieces(request_data: dict) -> list:
+    """The pieces of a request's conversation, in whichever API shape it arrived (as request_messages reads it)."""
+    if request_data.get("messages"):
+        return _message_pieces(request_data["messages"])
+    if request_data.get("input") is not None:
+        return _responses_pieces(request_data["input"])
+    if request_data.get("contents") is not None:
+        return _google_pieces(request_data["contents"])
+    return []
+
+
+def history_pieces(request_data: dict) -> list:
+    """The pieces of a request's conversation without the new prompt itself (the newest user message of a request that
+    ends with one): the prompt stage checks that, and a prompt sent again is checked again, never withheld unseen.
+    Measured 2026-12-02: without this, a blocked prompt the same user sent again was swapped for the notice before its
+    check, and the user got an answer instead of the block."""
+    pieces = [p for p in conversation_pieces(request_data) if p.text.strip()]
+    if last_role(request_messages(request_data, {})) == "user":
+        pieces = [p for p in pieces if not (p.kind == "user" and p.last)]
+    return pieces
+
+
+def pack_pieces(pieces: list, limit: int) -> list:
+    """Pieces in batches of at most `limit` characters of context; a longer piece is a batch of its own."""
+    batches: list = []
+    current: list = []
+    size = 0
+    for piece in pieces:
+        length = len(piece.line()) + 1
+        if current and size + length > limit:
+            batches.append(current)
+            current, size = [], 0
+        current.append(piece)
+        size += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def history_check_prompt(batch: list) -> str:
+    """The UserPrompt of a history check: what the portal shows as its User Prompt. Plain words, so it never fires a
+    guardrail on its own; the content travels in UserContext, where the portal shows it as Tool Output."""
+    names = sorted({p.name or "result" for p in batch if p.kind == "tool"})
+    if names and all(p.kind == "tool" for p in batch):
+        return ("Tool results returned to the agent: " + ", ".join(names))[:200]
+    return "Conversation content returned to the agent"
+
+
 RESPONSES_WEBSOCKET_PATHS = ("/v1/responses", "/responses")
 
 
@@ -622,6 +822,45 @@ def _shared_verdict_dir() -> Optional[str]:
         return None
 
 
+class ContentVerdicts:
+    """WITHHOLD-1: Radware's verdict on each piece of a conversation, by the sha256 of its scope and text (nothing else is
+    kept). The scope is the session, else the user: each session's exposure reaches the portal once.
+
+    A blocked piece is withheld from every later request that carries it, for `blocked_ttl`. An allowed piece is not checked
+    again for `allowed_ttl`; the shorter time lets a policy change reach the history soon. A piece this process does not
+    know (after a restart, on another worker or replica, or after the time) is checked again when a request carries it,
+    which is always safe."""
+
+    def __init__(self, allowed_ttl: float = 3600, blocked_ttl: float = 24 * 3600, max_entries: int = 50000) -> None:
+        self.allowed_ttl, self.blocked_ttl, self.max_entries = allowed_ttl, blocked_ttl, max_entries
+        self.items: OrderedDict[str, tuple[float, bool, str]] = OrderedDict()
+        self.inflight: dict[tuple[int, str], asyncio.Future] = {}
+
+    @staticmethod
+    def key(scope: str, text: str) -> str:
+        return hashlib.sha256((scope + "\x00" + text).encode("utf-8", "replace")).hexdigest()
+
+    def get(self, scope: str, text: str) -> Optional[tuple[bool, str]]:
+        key = self.key(scope, text)
+        item = self.items.get(key)
+        if not item:
+            return None
+        if item[0] < time.monotonic():
+            self.items.pop(key, None)
+            return None
+        return item[1], item[2]
+
+    def put(self, scope: str, text: str, blocked: bool, event_id: str = "") -> None:
+        key = self.key(scope, text)
+        current = self.items.get(key)
+        if current and current[1] and not blocked and current[0] > time.monotonic():
+            return  # an allow never replaces a block that is still in force (a vouch from a check that carried the notice)
+        self.items[key] = (time.monotonic() + (self.blocked_ttl if blocked else self.allowed_ttl), blocked, event_id)
+        self.items.move_to_end(key)
+        while len(self.items) > self.max_entries:
+            self.items.popitem(last=False)
+
+
 class PromptVerdicts:
     """Remembers prompt-stage verdicts per (session, prompt) and shares in-flight checks.
 
@@ -653,7 +892,9 @@ class PromptVerdicts:
 
     @staticmethod
     def key(session: str, prompt: str) -> str:
-        return session + "\x00" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        # "2": verdicts of 0.5.0 and before were judged with history that may now be withheld (WITHHOLD-1); a prompt
+        # blocked only by its history must not stay blocked from those files after an upgrade.
+        return "2\x00" + session + "\x00" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> Optional[tuple[bool, str]]:
         item = self.items.get(key)
@@ -669,6 +910,15 @@ class PromptVerdicts:
         self.items.move_to_end(key)
         while len(self.items) > self.max_entries:
             self.items.popitem(last=False)
+
+    def replace(self, key: str, blocked: bool, event_id: str) -> None:
+        """The final verdict of a prompt whose first verdict came from history that was then withheld (WITHHOLD-1)."""
+        self.put(key, blocked, event_id)
+        if self.shared_dir:
+            try:
+                self._write_shared(self._paths(key)[0], (blocked, event_id))
+            except OSError:
+                pass
 
     def note_failure(self, key: str) -> None:
         """A check that failed may still have been evaluated, and Radware would then allow this prompt when it
@@ -1082,6 +1332,9 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         allow_responses_websocket = pick(allow_responses_websocket, "allow_responses_websocket", "", False)
         self._clients: dict[int, httpx.AsyncClient] = {}
         self.prompt_verdicts = PromptVerdicts(shared_dir=_shared_verdict_dir(), lock_timeout=self.radware_timeout * 2 + 5)
+        # WITHHOLD-1: verdicts on pieces of conversations, and at most this many history checks at once per process.
+        self.content_verdicts = ContentVerdicts()
+        self._history_slots: dict[int, asyncio.Semaphore] = {}
         try:
             super().__init__(**kwargs)
         except TypeError:  # older LiteLLM rejects parameters it does not know
@@ -1274,7 +1527,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         if (self.block_as_error or plain_error or passthrough is None or _api_shape(request_data) == "google"
                 or (request_data.get("stream") and not STREAMED_PASSTHROUGH_WORKS)
                 or (_api_shape(request_data) == "responses" and not RESPONSES_PASSTHROUGH_WORKS)
-                or (stage == "prompt" and request_data.get("stream") and _request_path(request_data).endswith("/messages"))):
+                or (stage in ("prompt", "history") and request_data.get("stream") and _request_path(request_data).endswith("/messages"))):
             raise HTTPException(status_code=400, detail={"error": message, "radware_event_id": event_id, "stage": stage})
         # A normal 200 response that carries the message: no model call for a blocked prompt,
         # and the model's response (with its tool calls) replaced for a blocked tool call.
@@ -1289,28 +1542,32 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         except Exception:  # never let a log line change a verdict
             pass
 
-    async def _enforce(self, stage: str, fields: dict, request_data: dict, plain_error: bool = False,
-                       sizes: Optional[dict] = None, run: str = "") -> None:
+    async def _verdict(self, stage: str, fields: dict, request_data: dict, plain_error: bool = False,
+                       sizes: Optional[dict] = None, run: str = "", conversation: str = "",
+                       use_cache: bool = True) -> Optional[tuple[bool, str]]:
+        """One check: (blocked, event_id), or None when Radware gave no verdict and the fail mode is open. With the fail
+        mode close a failure stops the request here. `conversation` gives the check a ConversationID of its own."""
         user, user_source = resolve_identity(request_data, self.user_fields, self.user_fallback)
         session = resolve_session(request_data, self.session_headers, run)
         meta = {"stage": stage, "user": user, "userSource": user_source, "session": session,
                 "model": request_data.get("model"), "tool": fields.get("ToolName"), **(sizes or {})}
         started = time.monotonic()
         cache_key = PromptVerdicts.key(session, str(fields.get("UserPrompt", "")))
+        cached = stage == "prompt" and use_cache and not conversation
 
         async def check() -> tuple[bool, str]:
             key = self._api_key()
             if not key:
                 raise InspectionError("no Radware API key configured")
-            conversation = session
-            if stage == "prompt" and (self.call_scoped_prompts or self.prompt_verdicts.failed_before(cache_key)):
-                conversation = f"{session}~{uuid.uuid4().hex[:8]}"
-            body = {**fields, "UserIdentifier": user, "ConversationID": conversation,
+            target = conversation or session
+            if cached and (self.call_scoped_prompts or self.prompt_verdicts.failed_before(cache_key)):
+                target = f"{session}~{uuid.uuid4().hex[:8]}"
+            body = {**fields, "UserIdentifier": user, "ConversationID": target,
                     "ModelToUse": request_data.get("model") or "", "ApiKey": key}
             try:
                 blocked, event_id, _ = await self._inspect(body)
             except BaseException as error:  # a caller's disconnect too: the request may have gone out
-                if stage == "prompt":
+                if cached:
                     self.prompt_verdicts.note_failure(cache_key)
                 if isinstance(error, Exception) and not isinstance(error, InspectionError):  # a bug here must follow the fail mode, not surface as a 500
                     raise InspectionError(f"unexpected {type(error).__name__}: {redact(str(error))[:200]}") from None
@@ -1318,7 +1575,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
             return blocked, event_id
 
         try:
-            if stage == "prompt":
+            if cached:
                 (blocked, event_id), meta["verdictSource"] = await self.prompt_verdicts.resolve(cache_key, check)
             else:
                 blocked, event_id = await check()
@@ -1329,10 +1586,11 @@ class RadwareAgenticGuardrail(CustomGuardrail):
             self._note_stats(stage, sizes, ms, True)
             if self.fail_open:
                 verbose_proxy_logger.warning("Radware %s inspection failed (%s); fail mode open, allowed", stage, reason)
-                return
-            self._stop(stage, f"Radware Agentic AI Protection could not inspect this {stage} ({reason}); "
+                return None
+            what = "conversation content" if stage == "history" else stage
+            self._stop(stage, f"Radware Agentic AI Protection could not inspect this {what} ({reason}); "
                               "fail mode is close, so it was stopped.", request_data, "", plain_error)
-            return
+            return None
         record = {**meta, "blocked": blocked, "eventId": event_id, "ms": int((time.monotonic() - started) * 1000)}
         if meta.get("verdictSource", "radware") == "radware":  # a prompt verdict reused from another call waited for nothing
             self._note_stats(stage, sizes, record["ms"], False)
@@ -1345,11 +1603,214 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         self._log(record)
         if blocked:
             verbose_proxy_logger.info("Radware guardrail: blocked %s for %s, Event ID %s", stage, user, event_id)
-            self._stop(stage, block_message(stage, event_id), request_data, event_id, plain_error)
+        return blocked, event_id
+
+    async def _enforce(self, stage: str, fields: dict, request_data: dict, plain_error: bool = False,
+                       sizes: Optional[dict] = None, run: str = "") -> None:
+        verdict = await self._verdict(stage, fields, request_data, plain_error, sizes, run)
+        if verdict and verdict[0]:
+            self._stop(stage, block_message(stage, verdict[1]), request_data, verdict[1], plain_error)
+
+    # -- WITHHOLD-1: blocked content in the history (see withheld_notice)
+
+    def _context_of(self, messages: list, skip_last: bool = False, without_prompt: str = "") -> tuple[str, str]:
+        """(whole conversation text, the newest context_chars of it), as checks carry it."""
+        full = conversation_text(messages, skip_last, without_prompt)
+        return full, (full[-self.context_chars:] if len(full) > self.context_chars else full)
+
+    def _scope(self, request_data: dict) -> str:
+        """Where content verdicts are kept: the session (a session header or LiteLLM's session), else the user. A session's
+        first sight of a blocked piece is checked, so the portal records it for that session's user. Not the agent run of
+        RUN-1: a run has no id until its first tool call, so its prompt and its steps would be kept apart."""
+        headers = _headers(request_data)
+        for name in self.session_headers:
+            if headers.get(name.lower()):
+                return "s:" + str(headers[name.lower()])
+        session = get_session_id_from_request_data(request_data)
+        if session:
+            return "s:" + str(session)
+        return "u:" + resolve_identity(request_data, self.user_fields, self.user_fallback)[0]
+
+    def _withhold_known(self, pieces: list, scope: str) -> list:
+        """Writes the notice in place of each piece with a blocked verdict in force. Returns the (old, new) texts."""
+        changed: list = []
+        for piece in pieces:
+            if piece.withheld:
+                continue
+            verdict = self.content_verdicts.get(scope, piece.text)
+            if not verdict or not verdict[0]:
+                continue
+            notice = withheld_notice(piece.kind, verdict[1])
+            changed.extend(piece.put(notice) or [])
+            piece.withheld = True
+            for text in (notice, json.dumps({"result": notice}, ensure_ascii=False)):  # our own notice needs no check
+                self.content_verdicts.put(scope, text, False)
+        return changed
+
+    def reapply_withheld(self, request_data: dict) -> list:
+        """The notices again, from verdicts already known, with no Radware call: for a hook that may run after LiteLLM
+        wrote its own copy of the texts back into the request."""
+        if not self.send_context:
+            return []
+        return self._withhold_known(history_pieces(request_data), self._scope(request_data))
+
+    async def _protect_history(self, request_data: dict, inputs: Any, prompt_request: bool, run: str,
+                               plain_error: bool, scope: str) -> list:
+        """Withholds what is known to be blocked, then checks the pieces this process has not seen. On a new prompt, the
+        model's own replies that the prompt check carries in its context are left to that check (see _check_prompt): in a
+        running session they are the only new pieces, so a prompt costs no extra check. Tool results and earlier prompts
+        this process does not know (after an upgrade or a restart) are checked first, so a prompt check never carries a
+        piece that is still to be found blocked (measured 2026-12-02: otherwise the portal shows the user's "hi" blocked
+        once before the session recovers)."""
+        pieces = history_pieces(request_data)  # without the new prompt, which the prompt stage checks
+        changed = self._withhold_known(pieces, scope)
+        unknown = [p for p in pieces if not p.withheld and self.content_verdicts.get(scope, p.text) is None]
+        if prompt_request and any(p.kind == "assistant" for p in unknown):
+            window = self._context_of(request_messages(request_data, inputs), skip_last=True)[1]
+            unknown = [p for p in unknown if p.kind != "assistant" or p.line() not in window]
+        if unknown:
+            started = time.monotonic()
+            await self._check_pieces(unknown, request_data, run, plain_error, scope)
+            changed += self._withhold_known(pieces, scope)
+            self._log({"stage": "history", "pieces": len(pieces), "checked": len(unknown),
+                       "withheld": sum(1 for p in pieces if p.withheld), "ms": int((time.monotonic() - started) * 1000)})
+        elif changed:
+            self._log({"stage": "history", "pieces": len(pieces), "checked": 0, "withheld": sum(1 for p in pieces if p.withheld)})
+        return changed
+
+    async def _check_pieces(self, pieces: list, request_data: dict, run: str, plain_error: bool, scope: str) -> None:
+        """Checks pieces in as few calls as the context limit allows and records each verdict. Two requests that carry
+        the same new piece at once share one check."""
+        loop = asyncio.get_running_loop()
+        mine: list = []
+        waiting: list = []
+        seen: set = set()
+        for piece in pieces:
+            key = ContentVerdicts.key(scope, piece.text)
+            if key in seen:
+                continue
+            seen.add(key)
+            pending = self.content_verdicts.inflight.get((id(loop), key))
+            if pending is not None:
+                waiting.append(pending)
+                continue
+            future = loop.create_future()
+            self.content_verdicts.inflight[(id(loop), key)] = future
+            mine.append((piece, key, future))
+        try:
+            await asyncio.gather(*(self._judge(batch, request_data, run, plain_error, scope)
+                                   for batch in pack_pieces([item[0] for item in mine], self.context_chars)))
+        finally:
+            for _, key, future in mine:
+                self.content_verdicts.inflight.pop((id(loop), key), None)
+                if not future.done():
+                    future.set_result(None)
+        if waiting:
+            await asyncio.gather(*(asyncio.shield(future) for future in waiting))
+            # The other request's check may have failed or been stopped: what is still unknown is checked here.
+            leftover = [p for p in pieces if self.content_verdicts.get(scope, p.text) is None
+                        and ContentVerdicts.key(scope, p.text) not in {item[1] for item in mine}]
+            for batch in pack_pieces(leftover, self.context_chars):
+                await self._judge(batch, request_data, run, plain_error, scope)
+
+    async def _judge(self, batch: list, request_data: dict, run: str, plain_error: bool, scope: str) -> None:
+        """Checks one batch; a blocked batch of several pieces is split until the blocked pieces are known. Pieces that are
+        blocked only together are all withheld. A piece longer than the limit goes in overlapping parts."""
+        text = "\n".join(p.line() for p in batch)
+        limit = max(2000, self.context_chars)
+        step = limit - 500
+        parts = [text[i:i + limit] for i in range(0, max(1, len(text) - 500), step)] if len(text) > limit else [text]
+        verdicts = await asyncio.gather(*(self._ask_history(part, batch, request_data, run, plain_error) for part in parts))
+        blocked = [v for v in verdicts if v and v[0]]
+        if not blocked:
+            if all(v is not None for v in verdicts):
+                for piece in batch:
+                    self.content_verdicts.put(scope, piece.text, False)
+            return
+        event_id = blocked[0][1]
+        if len(batch) == 1:
+            self.content_verdicts.put(scope, batch[0].text, True, event_id)
+            return
+        middle = len(batch) // 2
+        await asyncio.gather(self._judge(batch[:middle], request_data, run, plain_error, scope),
+                             self._judge(batch[middle:], request_data, run, plain_error, scope))
+        known = [self.content_verdicts.get(scope, p.text) for p in batch]
+        if all(v is not None and not v[0] for v in known):
+            for piece in batch:
+                self.content_verdicts.put(scope, piece.text, True, event_id)
+
+    async def _ask_history(self, context: str, batch: list, request_data: dict, run: str,
+                           plain_error: bool) -> Optional[tuple[bool, str]]:
+        """A history check: plain words as UserPrompt, the pieces as UserContext, in a conversation of its own so it never
+        mixes with the session's steps that Behavioral Protection reads."""
+        slots = self._history_slots.get(id(asyncio.get_running_loop()))
+        if slots is None:
+            slots = self._history_slots.setdefault(id(asyncio.get_running_loop()), asyncio.Semaphore(HISTORY_CHECKS_AT_ONCE))
+        prompt = history_check_prompt(batch)
+        session = resolve_session(request_data, self.session_headers, run)
+        sizes = {"conversationChars": len(context), "contextChars": len(context), "promptChars": len(prompt), "pieces": len(batch)}
+        async with slots:
+            return await self._verdict("history", {"UserPrompt": prompt, "UserContext": context}, request_data, plain_error,
+                                       sizes, run, conversation=f"{session}~h{uuid.uuid4().hex[:8]}")
+
+    async def _check_prompt(self, messages: list, request_data: dict, inputs: Any, run: str, plain_error: bool,
+                            scope: str) -> list:
+        """The prompt stage. WITHHOLD-1: when the check is blocked and carried history, the prompt is asked about alone; if
+        Radware allows it alone, the block came from the history, so the pieces it carried are checked, the blocked ones
+        withheld, and the prompt checked again with the notice in their place."""
+        prompt = latest_user_prompt(messages)
+        if not prompt:
+            return []
+        changed: list = []
+        session = resolve_session(request_data, self.session_headers, run)
+        attempt = 1
+        while True:
+            fields: dict = {"UserPrompt": prompt}
+            full, context = self._context_of(messages, skip_last=True)
+            if self.send_context and context:
+                fields["UserContext"] = context
+            sizes = {"conversationChars": len(full), "contextChars": len(fields.get("UserContext", "")),
+                     "promptChars": len(prompt)}
+            verdict = await self._verdict("prompt", fields, request_data, plain_error, sizes, run, use_cache=attempt == 1)
+            if verdict is None:  # no verdict, fail mode open
+                return changed
+            blocked, event_id = verdict
+            if not (blocked and attempt == 1 and fields.get("UserContext")):
+                break
+            alone = await self._verdict("prompt", {"UserPrompt": prompt}, request_data, plain_error,
+                                        {"conversationChars": 0, "contextChars": 0, "promptChars": len(prompt)}, run,
+                                        conversation=f"{session}~p{uuid.uuid4().hex[:8]}")
+            if alone is None or alone[0]:
+                break  # the prompt itself, or no answer: the block stands
+            pieces = history_pieces(request_data)
+            suspects = [p for p in pieces if p.line() in context]
+            if suspects:
+                await self._check_pieces(suspects, request_data, run, plain_error, scope)
+            found = self._withhold_known(pieces, scope)
+            self._log({"stage": "history-blocked-prompt", "suspects": len(suspects), "withheld": len(found), "eventId": event_id})
+            if not found:
+                break  # nothing in the history is blocked alone: the block stands
+            changed += found
+            messages = request_messages(request_data, inputs)
+            attempt = 2
+        if attempt == 2:
+            self.prompt_verdicts.replace(PromptVerdicts.key(session, prompt), blocked, event_id)
+        if blocked:
+            # The client keeps a blocked prompt in its history: later requests withhold it.
+            self.content_verdicts.put(scope, prompt, True, event_id)
+            self._stop("prompt", block_message("prompt", event_id), request_data, event_id, plain_error)
+            return changed
+        self.content_verdicts.put(scope, prompt, False)
+        if fields.get("UserContext"):  # what this check carried and Radware allowed needs no check of its own
+            for piece in conversation_pieces(request_data):
+                if piece.text.strip() and self.content_verdicts.get(scope, piece.text) is None and piece.line() in context:
+                    self.content_verdicts.put(scope, piece.text, False)
+        return changed
 
     # -- LiteLLM entry points. The core; which methods expose it depends on the LiteLLM version.
 
-    async def _inspect_call(self, inputs: dict, request_data: dict, input_type: str, call_type: Any = None, plain_error: bool = False) -> None:
+    async def _inspect_call(self, inputs: dict, request_data: dict, input_type: str, call_type: Any = None, plain_error: bool = False) -> list:
+        """Returns the (old, new) texts of what was withheld, for LiteLLM's own write-back (see _apply_unified)."""
         messages = request_messages(request_data, inputs)
         api = _api_shape(request_data)
         run = ""
@@ -1365,33 +1826,34 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                 # Not a conversation this module can read: said out loud, by its field names only.
                 self._log({"stage": "unknown-format", "callType": call_type, "api": api,
                            "keys": sorted(k for k in request_data if k not in INTERNAL_REQUEST_KEYS)[:20]})
-                return
-            # Only a new user prompt is a prompt-stage event. Agent steps that carry tool
-            # results are judged through the tool calls they lead to.
-            if last_role(messages) != "user":
+                return []
+            prompt_request = last_role(messages) == "user"
+            scope = self._scope(request_data)
+            changed: list = []
+            if self.send_context:
+                # WITHHOLD-1: each piece of the conversation is checked once, when it first reaches the gateway; a blocked
+                # piece is withheld from the model and from later checks, in this request and in every later one.
+                changed = await self._protect_history(request_data, inputs, prompt_request, run, plain_error, scope)
+                if changed:
+                    messages = request_messages(request_data, inputs)
+            # Only a new user prompt is a prompt-stage event. Agent steps that carry tool results are judged through
+            # their history check above and the tool calls they lead to.
+            if not prompt_request:
                 self._log({"stage": "prompt-skipped", "lastRole": last_role(messages),
                            "roles": [m.get("role") for m in messages[-4:] if isinstance(m, dict)],
                            "api": api})
-                return
-            prompt = latest_user_prompt(messages)
-            if prompt:
-                fields: dict = {"UserPrompt": prompt}
-                full = conversation_text(messages, skip_last=True)
-                if self.send_context:
-                    context = full[-self.context_chars:] if len(full) > self.context_chars else full
-                    if context:
-                        fields["UserContext"] = context
-                sizes = {"conversationChars": len(full), "contextChars": len(fields.get("UserContext", "")),
-                         "promptChars": len(prompt)}
-                await self._enforce("prompt", fields, request_data, plain_error, sizes, run)
-            return
+                return changed
+            changed += await self._check_prompt(messages, request_data, inputs, run, plain_error, scope)
+            return changed
 
-        # Response: each tool call the model asks for, before the caller runs it.
+        # Response: each tool call the model asks for, before the caller runs it. The context carries the notice in place
+        # of withheld content, whatever request object LiteLLM hands this hook.
+        if self.reapply_withheld(request_data):
+            messages = request_messages(request_data, inputs)
         tools = request_tools(request_data, inputs)
         prompt = latest_user_prompt(messages)
         # The latest user message travels as UserPrompt; the context carries the rest.
-        full = conversation_text(messages, without_prompt=prompt)
-        context = full[-self.context_chars:] if len(full) > self.context_chars else full
+        full, context = self._context_of(messages, without_prompt=prompt)
         for call in inputs.get("tool_calls") or []:
             name, args = tool_call_parts(call)
             if not name:
@@ -1408,6 +1870,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
             sizes = {"conversationChars": len(full), "contextChars": len(fields.get("UserContext", "")),
                      "promptChars": len(fields["UserPrompt"])}
             await self._enforce("tool", fields, request_data, plain_error, sizes, run)
+        return []
 
     async def _apply_unified(self, inputs: Any, request_data: dict, input_type: str, logging_obj: Any = None) -> Any:
         # The rest of the routes go through OtherRoutes, which sees them whole.
@@ -1420,7 +1883,15 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         if path.endswith(NOT_A_CONVERSATION_PATHS):
             self._log({"stage": "not-inspected", "callType": path.rsplit("/", 1)[-1]})
             return inputs
-        await self._inspect_call(inputs, request_data, input_type)
+        changed = await self._inspect_call(inputs, request_data, input_type)
+        # WITHHOLD-1: LiteLLM writes the texts it handed this method back into the request after it returns, so the
+        # withheld texts are swapped there too; otherwise its write-back would put the blocked content back.
+        texts = inputs.get("texts") if isinstance(inputs, dict) else None
+        if changed and isinstance(texts, list):
+            swap = {old: new for old, new in changed if isinstance(old, str)}
+            for index, text in enumerate(texts):
+                if isinstance(text, str) and text in swap:
+                    texts[index] = swap[text]
         return inputs
 
     # Classic hooks: the raw request and the raw response, on any route of any LiteLLM version.
@@ -1472,6 +1943,10 @@ class OtherRoutes(CustomLogger):
         elif not request_messages(data, {}):  # apply_guardrail is not even called when there is no text to pass on
             self.guardrail._log({"stage": "unknown-format", "callType": str(call_type), "api": _api_shape(data),
                                  "keys": sorted(k for k in data if k not in INTERNAL_REQUEST_KEYS)[:20]})
+        else:
+            # WITHHOLD-1: whether this hook runs before or after the guardrail's own, the request leaves with the notice in
+            # place of content already known to be blocked.
+            self.guardrail.reapply_withheld(data)
         return data
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:

@@ -2,10 +2,25 @@
 
 Every release is proven before it ships: unit tests on many LiteLLM versions, the installer on every deployment shape
 and failure case, clean machines that follow the customer guide word for word, and live checks against the Radware
-service whose Event IDs are then found in the Radware portal. This page records the round for **0.5.0**
-(2026-11-30). Test agents are called agent A and agent B; Event IDs are shown by their number and suffix.
+service whose Event IDs are then found in the Radware portal. This page records the round for **0.5.1**
+(2026-12-02) and the full round for **0.5.0** (2026-11-30). Test agents are called agent A and agent B; Event IDs are
+shown by their number and suffix.
 
-## Summary
+## 0.5.1: blocked content in the history (2026-12-02)
+
+The case: with Credential & API Keys on Block and Report, an agent read a script that held a database password. The
+password reached the model unchecked, and every later prompt and tool call of the session was blocked, "hi" included.
+Agent A had Credential & API Keys set to Block and Report for this round.
+
+| Area | What ran | Result |
+|---|---|---|
+| Module unit tests | 82 tests (17 new for the history check and withholding) on the 12 LiteLLM versions of 0.5.0 | All pass (9 tests of the newer guardrail interface skip below 1.83) |
+| Gateway history matrix | The case through a real gateway on the 12 versions, a stand-in Radware that blocks the password wherever a check carries it, and a model that records what it receives. Each format: the agent step that brings the file, then "hi" with the original file still in the history: chat, streamed chat, Responses, `/openai/v1/responses`, Anthropic Messages (tool result as text and as blocks), Google | Before (0.4.4, 1.104): the password reached the model on every format and every "hi" was blocked. 0.5.1, every version and format: the model got the notice and never the password, nothing was blocked for the caller. On 1.74.9 the `/openai/v1/responses` and Google routes are not served by that version, as before |
+| Live, the same case with Radware | The matrix above against the Radware service with agent A, LiteLLM 1.104.0 and 1.111.1 | Before: 6 of 6 "hi" blocked, the password reached the model. 0.5.1: 24 of 24 steps answered, the model got the notice every time |
+| Live, more cases | A session that already carried the file when the gateway started (the state after an upgrade); a user who types a password, then asks something else; a tool call right after the withheld file | The session recovered on its next prompt (one time, about 2.7 s) with no block for the user; the typed password was blocked and then withheld, the next prompt answered; the tool check passed with the notice in its context |
+| Portal | Every Event ID of the live runs looked up in Security Events | 30 found: AI Guardrails, Secret Key Exposure, Block and Report, on the Tool Output step; the withhold checks read "Tool results returned to the agent: read_file" as their User Prompt |
+
+## Summary (0.5.0)
 
 | Area | What ran | Result |
 |---|---|---|

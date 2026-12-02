@@ -7,6 +7,9 @@ applications:
   AI Guardrails of your Radware agent.
 - **Every tool call the model asks for is checked before the application or agent runs it** - Radware's Behavioral
   Protection and Tool Control.
+- **Every tool result is checked the first time it reaches the gateway, before the model gets it.** Content your
+  policy blocks, such as a file with a password that an agent read, is withheld: the model gets a short notice in its
+  place, in that request and every later one, and the conversation goes on.
 
 A blocked request gets a normal reply that carries the block notice and a Radware **Event ID**, so the user sees why
 and the event can be found in the Radware portal, with the user's name and the session.

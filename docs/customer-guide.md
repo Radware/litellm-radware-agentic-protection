@@ -16,6 +16,9 @@ applications themselves:
   guardrails of your Radware agent.
 - **Every tool call the model asks for is checked before it reaches the application or agent that would run it.**
   Radware's Behavioral Protection and Tool Control.
+- **Every tool result is checked the first time it reaches the gateway, before the model gets it.** The guardrails of
+  your Radware agent, for example Credential & API Keys on a file that an agent read. Content your policy blocks is
+  withheld: the model gets a short notice in its place, and the conversation goes on (see section 13).
 
 A blocked request gets a reply that carries the block notice and a Radware Event ID, so the user sees why, and
 the event can be found in the Radware portal. Each event shows the user and, where the application sends one,
@@ -438,7 +441,9 @@ For each check, the module sends Radware's API:
 
 - **Prompt check:** the new user prompt and the conversation before it (user, assistant and tool messages, the newest 30,000 characters; system messages are not sent).
 - **Tool check:** the same, plus the name of the tool the model asked for, its arguments, and that tool's definition.
-- **With both:** the user name and session described in section 8, and the model's name.
+- **History check:** a tool result the first time a request carries it, and, after the gateway restarts, the earlier
+  messages of a conversation once. Never the system messages.
+- **With each:** the user name and session described in section 8, and the model's name.
 
 Your model provider keys, the LiteLLM master key and the model's other settings never leave the gateway.
 
@@ -535,6 +540,17 @@ in the GitHub repository.
   the full analysis runs first, so tool checks with Behavioral Protection take longer, and long conversations take
   longer than short ones. Streamed replies arrive once they have been checked, not word by word.
 - **What a block looks like:** a normal reply in the caller's own format that carries the notice and the Event ID, wherever LiteLLM can produce one, and otherwise HTTP 400 with the notice. The Google format and a streamed prompt in the Anthropic format always get the 400. `--on-block error` gives the 400 everywhere.
+- **Blocked content in the history.** Applications send the whole conversation to the model with every call, so a
+  tool result stays in every later request. When Radware blocks a tool result (or a user's message, or a model reply),
+  the module withholds it from the model in that request and in every later one of the session, and puts this notice
+  in its place: `[Radware Agentic AI Protection withheld this tool result: the security policy blocked its content
+  (Event ID ...). The content was not sent to the model.]` The model can tell the user, the session goes on, and later
+  checks carry the notice, not the content. The portal shows the block where the content entered: User Prompt "Tool
+  results returned to the agent: <tool>", Tool Output blocked.
+- **Time for tool results:** an agent step that brings new tool results waits for one more check before the model
+  call (about 0.6 seconds, at most 1.3 seconds, on the EU deployment, measured 2026-12-02). A user's prompt costs no
+  extra check. After the gateway restarts, the first call of each running session also checks that session's earlier
+  tool results once.
 - **Responses API WebSocket mode** is turned off, because LiteLLM applies no guardrails there. Clients fall back to HTTP by themselves.
 - **Embeddings** are not checked: they carry no conversation and no answer.
 - **Files beside your configuration.** When the configuration's folder is shared from the host, the wrapper and the module are placed in that folder. Exclude `radware-litellm.yaml` and `radware_agentic_guardrail.py` from any tool that syncs that folder. `status` warns if they are gone, and running the installer again puts them back.
