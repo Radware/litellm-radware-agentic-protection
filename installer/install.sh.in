@@ -2018,13 +2018,26 @@ apply_compose(){
   r override | base64 -d > "$override"
   chmod 644 "$override"
   say "  Applying with Docker Compose (the gateway is down for as long as LiteLLM takes to start)..."
-  if [ "$ALREADY_INSTALLED" = "yes" ]; then add_rollback "compose_up $(printf '%q' "$override")"; else add_rollback "compose_up ''"; fi
-  if ! compose_up "$override"; then
+  # Running again, the override is the one the gateway already has, which leaves Compose nothing to change, yet the
+  # module or its settings are new: only a forced recreate loads them. Undone the same way, once the earlier files
+  # are back.
+  local rc=0
+  if [ "$ALREADY_INSTALLED" = "yes" ]; then
+    add_rollback "restore_previous_files; compose_up_forced $(printf '%q' "$override")"
+    FORCE_RECREATE="yes"
+  else
+    add_rollback "compose_up ''"
+  fi
+  compose_up "$override" || rc=$?
+  FORCE_RECREATE="no"
+  if [ "$rc" != 0 ]; then
     fail E531 "Docker Compose could not recreate the gateway." "$(run_why)" "Please send the support file to Radware."
   fi
   refresh_target_after_recreate
   persist_compose
 }
+
+compose_up_forced(){ FORCE_RECREATE="yes"; compose_up "${1:-}"; local rc=$?; FORCE_RECREATE="no"; return "$rc"; }
 
 refresh_target_after_recreate(){
   case "$GW_KIND" in
@@ -2275,11 +2288,19 @@ remove_new_files(){ # a first installation that did not finish: nothing of it st
   rm -rf "$HOME_DIR/key" "$HOME_DIR/runtime" "$HOME_DIR/original"
 }
 
+# In place: a running gateway mounts these folders, and a folder made anew would leave it the deleted, empty one, its
+# key gone until the next restart. Files of this run that the saved copy does not have are removed.
 restore_previous_files(){
-  local saved="$BACKUP_DIR/previous"
+  local saved="$BACKUP_DIR/previous" dir entry
   [ -d "$saved" ] || return 0
-  rm -rf "$HOME_DIR/runtime" "$HOME_DIR/key"
-  cp -a "$saved/runtime" "$saved/key" "$HOME_DIR/"
+  for dir in runtime key; do
+    [ -d "$saved/$dir" ] || continue
+    mkdir -p "$HOME_DIR/$dir"
+    for entry in "$HOME_DIR/$dir"/* "$HOME_DIR/$dir"/.[!.]*; do
+      if [ -e "$entry" ] && [ ! -e "$saved/$dir/${entry##*/}" ]; then rm -rf "$entry"; fi
+    done
+    cp -a "$saved/$dir/." "$HOME_DIR/$dir/"
+  done
   if [ -f "$saved/state.env" ]; then cp -a "$saved/state.env" "$HOME_DIR/state.env"; fi
   place_drop_in_files
 }
@@ -2292,6 +2313,11 @@ cmd_install(){
   acquire_lock
   if [ -f "$HOME_DIR/state.env" ] && [ "$(. "$HOME_DIR/state.env" 2>/dev/null; printf '%s' "${STATUS:-}")" = "applying" ]; then fail_interrupted_run E106; fi
   if [ -f "$HOME_DIR/state.env" ]; then HAD_STATE="yes"; fi
+  # Running again: the endpoint of the installation stays (a key works only in its own region), unless another is named.
+  if [ -z "$ENDPOINT_ARG" ] && [ "$HAD_STATE" = "yes" ]; then
+    ENDPOINT_ARG="$(. "$HOME_DIR/state.env" 2>/dev/null; printf '%s' "${ENDPOINT:-}")"
+    if [ -n "$ENDPOINT_ARG" ]; then log "endpoint from the previous install: $ENDPOINT_ARG"; fi
+  fi
   step "Checking this machine"; check_machine
   step "Finding the LiteLLM gateway"; find_gateway
   step "Checking the gateway"; check_gateway; check_persist_in

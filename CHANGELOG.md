@@ -2,11 +2,32 @@
 
 ## [0.5.2] - 2026-12-17
 
+Includes 0.5.1, which was not released on its own (its entry is below in CHANGELOG.md): content that Radware blocks
+in a conversation's history is withheld from the model in place of blocking every later step of the session, and
+tool results are checked the first time they reach the gateway.
+
+**To upgrade** an installation made with the installer, download the new `install.sh` and run it again (customer
+guide, section 6, "Upgrade the protection"). It keeps the key, the fail mode and the endpoint. A hand-made
+installation: replace `radware_agentic_guardrail.py` and `set-key.sh`, then recreate the gateway (section 9).
+
 ### Changed
 - **The Radware key now travels only in the `Authorization: Bearer` header**, never in the request body. Radware
   counts a key in the body (`ApiKey`) as its old API and asks every integration to move off it. The module, the
   installer's key check and the hand-made kit's `set-key.sh` all send it this way. The installer's connectivity
   check sends no key at all. No setting changes: replace the files and restart the gateway.
+
+### Fixed
+- **Running the installer again now puts a change in force on a Docker Compose gateway.** A newer module, or another
+  fail mode, reached the files but not the running gateway: Docker Compose kept the container, because its
+  definition had not changed, so the gateway went on with the earlier module or fail mode until its next restart.
+  The installer now recreates the gateway in that case.
+- **A run again that stops before it finishes keeps the gateway's key in reach.** When a run that changed files was
+  declined, was a `--dry-run`, or failed a check, the earlier files came back as new folders, and the running gateway,
+  which mounts the folder, was left with an empty one: no key until its next restart, so every request was stopped
+  (fail mode close) or went through unchecked (fail mode open). The files are now put back in place, and after a
+  failure on a running gateway, the gateway is recreated with them.
+- **Running the installer again keeps the Radware endpoint of the installation** (`--endpoint`), instead of checking
+  the key on the default endpoint, where a key from another region does not work.
 
 ## [0.5.1] - 2026-12-02
 
