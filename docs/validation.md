@@ -9,18 +9,44 @@ and agent B, and Event IDs are shown by their number and suffix.
 ## 0.5.2: the key in the Authorization header only (2026-12-17)
 
 Radware asks every integration to send the key only as `Authorization: Bearer` and counts a key in the request body
-(`ApiKey`) as its old API. Up to 0.5.1 the module and the kit's `set-key.sh` sent it in the body. 0.5.2 changes only
-that.
+(`ApiKey`) as its old API. Up to 0.5.1 the module and the kit's `set-key.sh` sent it in the body. 0.5.2 changes that.
+It also fixes three problems of the installer when it runs again, the way an installation is upgraded, which this
+round found on clean machines (see "What this round found and fixed" below).
 
 | Area | What ran | Result |
 |---|---|---|
 | The service | Direct calls to the EU deployment with the key in the body only, in the header only, with no key, with a wrong key in the header, and an injection prompt with the key in each place | The header alone is accepted and evaluated: both injection prompts blocked with an Event ID, no key and a wrong key answered 401 |
 | Module unit tests | 143 tests (4 new: the key only in the header, a replaced key file reaches the header with no restart, every attempt and the fallback carry it, the installer key check) on the 12 LiteLLM versions of 0.5.0 | All pass (the newer guardrail interface tests skip below 1.83) |
 | Where the key travels | The history matrix of 0.5.1 (1.74.9, 1.104.0, 1.111.1) and the route matrix of 0.5.0 (1.104.0, 1.111.1, the real client libraries), with a stand-in Radware that records where each request carried its key | Results as in 0.5.1. 68 of 68 and 216 of 216 requests carried the key only in the header (0.5.1 for contrast: every request in the body only) |
-| CI install cycle | `tests/e2e/install-cycle.sh` as a non-root user with sudo, with a stand-in Radware that refuses a key in the body | 20 pass, 0 fail (the connectivity checks carry no key, every other request the header only) |
+| Clean machines | The customer guide, sections 2 to 6, as the normal sudo user: Ubuntu 24.04.5 (Docker 29.1, Compose 2.40) and Red Hat Enterprise Linux 9.6 with SELinux enforcing (Docker CE 29.10, Compose 5.8), LiteLLM 1.114.0 from its official image. New: after each `--fail-mode` change, the walk reads what the running gateway loaded, from the gateway's own start record | 23 of 23 on both, 0 SELinux denials |
+| Upgrade with the installer | From the published 0.5.0, installed with fail mode open, to 0.5.2 as section 6 "Upgrade the protection" says: `install.sh` downloaded and checked alone, then run again in a real terminal | 22 pass, 0 fail on both: no question about the key or the fail mode, the gateway recreated once, the running gateway loaded 0.5.2 with fail mode open and its key, test Event IDs under the same agent, `status` and the live checks |
+| Upgrade by hand | A hand-made 0.5.0 kit (section 9), then section 9 "To upgrade": the module and `set-key.sh` downloaded and checked, the gateway recreated, `set-key.sh --check` | 14 pass, 0 fail on both: 0.5.2 in the gateway, the test prompt blocked under the same agent, `settings.json` and the key file untouched |
+| CI install cycle | `tests/e2e/install-cycle.sh` as a non-root user with sudo, with a stand-in Radware that refuses a key in the body. New: the installer run again with another fail mode, a run again that fails late, one that is declined, and a dry run, each followed by what the running gateway loaded and calls through it | 42 pass, 0 fail, on GitHub's runner and on the Ubuntu machine (the connectivity checks carry no key, every other request the header only) |
+| The new checks against the earlier code | The same cycle with the two installer fixes taken out: no recreate when the installer runs again, and the earlier folders made anew | 8 of the new checks fail, as they must: the new fail mode did not reach the running gateway, and the failed, declined and dry runs left it without its key |
 | Install by hand | `tests/e2e/manual-compose.sh`: the guide's section 9 with the real Radware service and agents A and B, as a non-root user with sudo | Every check from the key check on passed: `set-key.sh --check`, the test prompt blocked, rotation to agent B and back by Event ID with no restart, a refused key, the endpoint commands, fail close and fail open. The test host runs several other LiteLLM gateways, so the key saved before the first deploy became readable by the gateway only at the key check (the guide's next step), and the first prompt in between was stopped. This is unchanged since 0.5.0, where clean machines passed every step |
 | Upgrade in place | The hand-made kit on a lab copy of a customer's Compose gateway (LiteLLM 1.104 with its own login module, EU endpoint), from 0.5.1 to 0.5.2 by replacing the module and `set-key.sh` and restarting, as a non-root user with sudo: every route, a tool call with a 40,000-character conversation, the endpoint commands, rotation to agent B and back, the customer's next deploy, rollback and undo | 36 pass, 0 fail |
 | Portal | Every Event ID of the live runs looked up in Security Events | 53 found: AI Guardrails, Prompt Injection, Block and Report, each under the agent whose key was in use (agent B after each rotation) |
+
+### What this round found and fixed
+
+Found on the clean machines in the installer of 0.5.0 and 0.5.1, and fixed in 0.5.2:
+
+- **Running the installer again did not put its change in force on a Docker Compose gateway.** The override it adds
+  was the same as before, so Docker Compose kept the running container. The new module or fail mode reached the
+  files, and the installer said Done, but the gateway went on with the earlier one until its next restart. The
+  installer now recreates the gateway when it runs again. What the running gateway loaded, from its own start record:
+
+| Step | 0.5.0 installer | 0.5.2 installer |
+|---|---|---|
+| Upgrade from 0.5.0 | Same container, 0.5.0 still running | New container, 0.5.2 running |
+| `--fail-mode open` | Same container, fail close still in force | New container, fail open in force |
+
+- **A run again that stopped could leave the running gateway without its key.** A run that was declined, a
+  `--dry-run`, or one that failed a check put the earlier files back as new folders. The running gateway kept the
+  deleted folder, with no key until its next restart: every request was stopped (fail close) or went through
+  unchecked (fail open). The files now go back in place, and after a failure the gateway is recreated with them.
+- **A run again checked the key on the default endpoint** when `--endpoint` was not given again, and a key from
+  another region does not work there. The installer now keeps the endpoint of the installation.
 
 ## 0.5.1: blocked content in the history (2026-12-02)
 

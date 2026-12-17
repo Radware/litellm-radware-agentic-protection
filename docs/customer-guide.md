@@ -177,7 +177,6 @@ Done. The gateway is protected by Radware.
   Find the test events in the portal, under Security Events: LiteLLM-Gateway-1796039258-86u98r LiteLLM-Gateway-1796039259-k6pgl2
   Agent: LiteLLM-Gateway    Endpoint: https://api-agentic-eu.radwarecloud.com
 
-  Keep install.sh: status, test, rotate-key and uninstall all run from it.
   After some real traffic, run: sudo bash /opt/radware-litellm/install.sh status
   It shows which users the portal sees, so you know whether the identity needs attention.
   Log of this run: /opt/radware-litellm/logs/20261130-150936-install/wizard.log
