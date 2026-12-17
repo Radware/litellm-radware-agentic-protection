@@ -772,7 +772,8 @@ def cmd_net(args):
         emit("tls_subject", subject)
     try:
         with http_client(proxy, ca_file, timeout=15.0) as client:
-            response = client.post(endpoint.rstrip("/") + DIGESTER_PATH, json={"UserPrompt": "connectivity check", "UserIdentifier": "radware-installer", "ApiKey": ""})
+            # No key at all: any HTTP answer (Radware answers 401) proves the path reaches Radware.
+            response = client.post(endpoint.rstrip("/") + DIGESTER_PATH, json={"UserPrompt": "connectivity check", "UserIdentifier": "radware-installer"})
         emit("http_status", response.status_code)
         emit("http_server", response.headers.get("server", ""))
         emit("result", "ok")
@@ -786,8 +787,10 @@ def cmd_net(args):
 
 
 def radware_call(client, endpoint, key, prompt, conversation):
-    response = client.post(endpoint.rstrip("/") + DIGESTER_PATH,
-                           json={"UserPrompt": prompt, "UserIdentifier": "radware-installer-check", "ConversationID": conversation, "ApiKey": key})
+    # The key goes only in the Authorization header, as the module sends it (0.5.2): Radware counts a body ApiKey as
+    # its old API.
+    response = client.post(endpoint.rstrip("/") + DIGESTER_PATH, headers={"Authorization": f"Bearer {key}"},
+                           json={"UserPrompt": prompt, "UserIdentifier": "radware-installer-check", "ConversationID": conversation})
     return response
 
 

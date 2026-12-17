@@ -37,7 +37,7 @@
 #
 # What goes out of the machine: from inside the gateway, a TLS connection to each model provider the configuration names
 # (nothing is sent over it), and to each of the two Radware addresses one fixed request with no key and no customer data:
-# {"UserPrompt": "connectivity check", "UserIdentifier": "radware-installer", "ApiKey": ""}
+# {"UserPrompt": "connectivity check", "UserIdentifier": "radware-installer"}
 # From this machine, one plain GET with no data to each of the same two addresses. A proxy, if the gateway uses one or
 # one is named here, sees those host names. In Kubernetes, kubectl talks to the cluster's API server. --endpoint adds an address.
 #

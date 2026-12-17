@@ -44,7 +44,7 @@ except ImportError:  # older LiteLLM versions
         value = request_data.get("litellm_session_id") or metadata.get("session_id")
         return str(value) if value else None
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 DEFAULT_API_BASE = "https://api-agentic-eu.radwarecloud.com"
 DIGESTER_PATH = "/llmp/digester/agentic-api"
@@ -1458,26 +1458,29 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                                          self.endpoint_file if seen is not None else "endpoint file removed")
             self._log({"stage": "endpoint", "using": url, "reason": "endpoint file" if seen is not None else "endpoint file removed"})
 
-    async def _post(self, body: dict) -> Any:
+    async def _post(self, body: dict, key: str) -> Any:
         """HOST-MOVE-1: the main deployment first; the fallback only for a key the main one refuses (401).
         Any other answer of the main deployment is final, so a moved account never reaches the fallback,
-        which answers a moved account's checks with "not blocked" without evaluating them (measured 2026-10-28)."""
+        which answers a moved account's checks with "not blocked" without evaluating them (measured 2026-10-28).
+        KEY-HEADER-1 (0.5.2): the key goes only in the Authorization header, never in the body. Radware counts a
+        body ApiKey as its old API and asks every integration to move off it (2026-12)."""
         self._refresh_endpoint()
         client = self._client()
+        headers = {"Authorization": f"Bearer {key}"}
         if self.fallback_url and time.monotonic() < self._primary_refused_until:
             # Within the window the fallback is asked first. It never extends the window, so the main
             # deployment is asked again at least every PRIMARY_RECHECK_SECONDS under any traffic.
-            response = await client.post(self.fallback_url, json=body, timeout=self.radware_timeout)
+            response = await client.post(self.fallback_url, json=body, headers=headers, timeout=self.radware_timeout)
             if response.status_code != 401:
                 return response
             self._primary_refused_until = 0.0  # the fallback refuses it too now: ask the main deployment
-        response = await client.post(self.radware_url, json=body, timeout=self.radware_timeout)
+        response = await client.post(self.radware_url, json=body, headers=headers, timeout=self.radware_timeout)
         if response.status_code != 401 or not self.fallback_url:
             if self._on_fallback:
                 self._on_fallback = False
                 self._log({"stage": "endpoint", "using": self.radware_url, "status": response.status_code})
             return response
-        response = await client.post(self.fallback_url, json=body, timeout=self.radware_timeout)
+        response = await client.post(self.fallback_url, json=body, headers=headers, timeout=self.radware_timeout)
         if 200 <= response.status_code < 300:
             self._primary_refused_until = time.monotonic() + PRIMARY_RECHECK_SECONDS
             if not self._on_fallback:
@@ -1485,7 +1488,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                 self._log({"stage": "endpoint", "using": self.fallback_url, "reason": "the main deployment refused the key (401)"})
         return response
 
-    async def _inspect(self, body: dict) -> tuple[bool, str, str]:
+    async def _inspect(self, body: dict, key: str = "") -> tuple[bool, str, str]:
         """One verdict, retrying what can recover: connection errors, 429 and 5xx (the service
         answers a passing 500 now and then). 401 and other client errors are final. A retried prompt gets its own
         conversation: the failed attempt may have been evaluated, see PromptVerdicts.note_failure.
@@ -1493,6 +1496,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
         every attempt (measured 2026-11-12 with a Radware that never answers: 20 s per attempt, one check after
         another), while the fail mode decides the request either way."""
         last = "no attempt was made"
+        key = key or self._api_key()
         conversation = body.get("ConversationID")
         for attempt in range(self.max_retries + 1):
             if attempt:
@@ -1500,7 +1504,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
                 if not body.get("ToolName"):
                     body = {**body, "ConversationID": f"{conversation}~retry{attempt}"}
             try:
-                response = await self._post(body)
+                response = await self._post(body, key)
             except httpx.TimeoutException:
                 last = f"no answer within {self.radware_timeout:g} seconds"
                 break
@@ -1563,7 +1567,7 @@ class RadwareAgenticGuardrail(CustomGuardrail):
             if cached and (self.call_scoped_prompts or self.prompt_verdicts.failed_before(cache_key)):
                 target = f"{session}~{uuid.uuid4().hex[:8]}"
             body = {**fields, "UserIdentifier": user, "ConversationID": target,
-                    "ModelToUse": request_data.get("model") or "", "ApiKey": key}
+                    "ModelToUse": request_data.get("model") or ""}  # the key travels in the header (KEY-HEADER-1)
             try:
                 blocked, event_id, _ = await self._inspect(body)
             except BaseException as error:  # a caller's disconnect too: the request may have gone out

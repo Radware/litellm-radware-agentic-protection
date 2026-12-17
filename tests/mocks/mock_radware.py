@@ -15,6 +15,10 @@
       lost-answer      the service as measured when an answer gets lost: the first check of a test card in a session
                        answers 500 although it was evaluated, and a repeat in that conversation is allowed
 
+The key must come in the Authorization header (0.5.2). A key in the body (`ApiKey`) is Radware's old API: the mock
+answers it with 400, so a test that sends one fails. Every request appends where its key was to
+/tmp/mock-radware-keys-<port>.jsonl (never the key itself).
+
 Usage: mock_radware.py <port>
 """
 import json
@@ -55,7 +59,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         current = mode()
-        if not body.get("ApiKey"):
+        auth = self.headers.get("Authorization") or ""
+        header_key = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+        try:
+            with open(f"/tmp/mock-radware-keys-{PORT}.jsonl", "a", encoding="utf-8") as log:
+                log.write(json.dumps({"header": bool(header_key), "body": "ApiKey" in body,
+                                      "user": body.get("UserIdentifier"), "tool": body.get("ToolName")}) + "\n")
+        except OSError:
+            pass
+        if "ApiKey" in body:
+            self._send(400, b'{"message":"key in the body (old API)"}')
+            return
+        if not header_key:
             self._send(401, b'{"message":"no key"}')
             return
         if current in ("401", "500"):

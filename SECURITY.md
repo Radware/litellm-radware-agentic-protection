@@ -25,8 +25,9 @@ loads, the installer and pre-check scripts, and the documentation. Findings in t
   `/opt/radware-litellm/key`, readable by root only, and passes it to the gateway as a mounted file or a Kubernetes
   Secret. It never goes on a command line, into an environment variable of the gateway, or into a log.
 - The module reads the key file on every check, so `rotate-key` replaces it with no restart. `uninstall` removes it.
-- Out-of-path requests carry the key **in the request body** (`ApiKey`), so a request body is secret-bearing. The
-  module never logs request bodies and never reads an HTTP error body, which can echo the request.
+- Out-of-path requests carry the key **only in the `Authorization` header** (since 0.5.2, as Radware asks: up to
+  0.5.1 it was in the request body as `ApiKey`). The module never logs request headers or bodies and never reads an
+  HTTP error body, which can echo the request.
 - The support file of the installer is scrubbed of secrets by their form and by their actual values, and is not
   written if a known secret is still found in it.
 - **Never commit a real key** to source, screenshots or issues.

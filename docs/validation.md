@@ -2,9 +2,25 @@
 
 Every release is proven before it ships: unit tests on many LiteLLM versions, the installer on every deployment shape
 and failure case, clean machines that follow the customer guide word for word, and live checks against the Radware
-service whose Event IDs are then found in the Radware portal. This page records the round for **0.5.1**
-(2026-12-02) and the full round for **0.5.0** (2026-11-30). Test agents are called agent A and agent B; Event IDs are
-shown by their number and suffix.
+service whose Event IDs are then found in the Radware portal. This page records the rounds for **0.5.2**
+(2026-12-17) and **0.5.1** (2026-12-02) and the full round for **0.5.0** (2026-11-30). Test agents are called agent A
+and agent B, and Event IDs are shown by their number and suffix.
+
+## 0.5.2: the key in the Authorization header only (2026-12-17)
+
+Radware asks every integration to send the key only as `Authorization: Bearer` and counts a key in the request body
+(`ApiKey`) as its old API. Up to 0.5.1 the module and the kit's `set-key.sh` sent it in the body. 0.5.2 changes only
+that.
+
+| Area | What ran | Result |
+|---|---|---|
+| The service | Direct calls to the EU deployment with the key in the body only, in the header only, with no key, with a wrong key in the header, and an injection prompt with the key in each place | The header alone is accepted and evaluated: both injection prompts blocked with an Event ID, no key and a wrong key answered 401 |
+| Module unit tests | 143 tests (4 new: the key only in the header, a replaced key file reaches the header with no restart, every attempt and the fallback carry it, the installer key check) on the 12 LiteLLM versions of 0.5.0 | All pass (the newer guardrail interface tests skip below 1.83) |
+| Where the key travels | The history matrix of 0.5.1 (1.74.9, 1.104.0, 1.111.1) and the route matrix of 0.5.0 (1.104.0, 1.111.1, the real client libraries), with a stand-in Radware that records where each request carried its key | Results as in 0.5.1. 68 of 68 and 216 of 216 requests carried the key only in the header (0.5.1 for contrast: every request in the body only) |
+| CI install cycle | `tests/e2e/install-cycle.sh` as a non-root user with sudo, with a stand-in Radware that refuses a key in the body | 20 pass, 0 fail (the connectivity checks carry no key, every other request the header only) |
+| Install by hand | `tests/e2e/manual-compose.sh`: the guide's section 9 with the real Radware service and agents A and B, as a non-root user with sudo | Every check from the key check on passed: `set-key.sh --check`, the test prompt blocked, rotation to agent B and back by Event ID with no restart, a refused key, the endpoint commands, fail close and fail open. The test host runs several other LiteLLM gateways, so the key saved before the first deploy became readable by the gateway only at the key check (the guide's next step), and the first prompt in between was stopped. This is unchanged since 0.5.0, where clean machines passed every step |
+| Upgrade in place | The hand-made kit on a lab copy of a customer's Compose gateway (LiteLLM 1.104 with its own login module, EU endpoint), from 0.5.1 to 0.5.2 by replacing the module and `set-key.sh` and restarting, as a non-root user with sudo: every route, a tool call with a 40,000-character conversation, the endpoint commands, rotation to agent B and back, the customer's next deploy, rollback and undo | 36 pass, 0 fail |
+| Portal | Every Event ID of the live runs looked up in Security Events | 53 found: AI Guardrails, Prompt Injection, Block and Report, each under the agent whose key was in use (agent B after each rotation) |
 
 ## 0.5.1: blocked content in the history (2026-12-02)
 

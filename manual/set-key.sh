@@ -97,12 +97,14 @@ base = base_of(chosen or from_file() or settings.get("api_base") or EU)
 # deployment, or one set in the endpoint file, never falls back.
 fallback = base_of(settings.get("api_base_fallback")) if not chosen and not from_file() else ""
 name = lambda b: {EU: "the default Radware endpoint"}.get(b, b)
-body = {"UserPrompt": "Radware key check", "UserIdentifier": "radware-key-check", "ConversationID": "radware-key-check", "ApiKey": key}
+body = {"UserPrompt": "Radware key check", "UserIdentifier": "radware-key-check", "ConversationID": "radware-key-check"}
 handlers = [urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=settings.get("ca_file") or None))]
 if settings.get("proxy_url"):
     handlers.append(urllib.request.ProxyHandler({"https": settings["proxy_url"], "http": settings["proxy_url"]}))
 def ask(target):
-    request = urllib.request.Request(target + "/llmp/digester/agentic-api", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    # The key goes only in the Authorization header, as the module sends it (0.5.2).
+    request = urllib.request.Request(target + "/llmp/digester/agentic-api", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
     with urllib.request.build_opener(*handlers).open(request, timeout=20) as response:
         return json.loads(response.read() or b"{}")
 try:

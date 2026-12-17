@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.2] - 2026-12-17
+
+### Changed
+- **The Radware key now travels only in the `Authorization: Bearer` header**, never in the request body. Radware
+  counts a key in the body (`ApiKey`) as its old API and asks every integration to move off it. The module, the
+  installer's key check and the hand-made kit's `set-key.sh` all send it this way. The installer's connectivity
+  check sends no key at all. No setting changes: replace the files and restart the gateway.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed

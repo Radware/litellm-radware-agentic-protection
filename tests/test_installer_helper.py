@@ -605,5 +605,22 @@ class OwnLinesInTheirFiles(unittest.TestCase):
         self.assertEqual(helper.remove_compose_mounts(LOCAL_YML, "litellm", MOUNTS), (LOCAL_YML, 0))
 
 
+class RadwareCallTests(unittest.TestCase):
+    def test_the_key_check_sends_the_key_only_in_the_authorization_header(self):
+        # 0.5.2: Radware counts a body ApiKey as its old API (2026-12).
+        sent = {}
+
+        class Client:
+            def post(self, url, json=None, headers=None, **kw):
+                sent.update(url=url, json=json, headers=headers)
+                return "answer"
+
+        self.assertEqual(helper.radware_call(Client(), "https://radware.example/", "sk-rdwr-k1", "p", "c"), "answer")
+        self.assertEqual(sent["url"], "https://radware.example" + helper.DIGESTER_PATH)
+        self.assertEqual(sent["headers"], {"Authorization": "Bearer sk-rdwr-k1"})
+        self.assertNotIn("ApiKey", sent["json"])
+        self.assertNotIn("sk-rdwr-k1", json.dumps(sent["json"]))
+
+
 if __name__ == "__main__":
     unittest.main()

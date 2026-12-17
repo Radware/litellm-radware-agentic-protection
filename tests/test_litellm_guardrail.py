@@ -544,11 +544,13 @@ class Guardrail(unittest.TestCase):
 
         calls = []
         guard.bodies = []
+        guard.sent_headers = []
 
         class Client:
-            async def post(self, url, json=None, timeout=None):
+            async def post(self, url, json=None, headers=None, timeout=None):
                 calls.append(url)
                 guard.bodies.append(json)
+                guard.sent_headers.append(headers)
                 item = answers.pop(0)
                 if isinstance(item, Exception):
                     raise item
@@ -615,6 +617,34 @@ class Guardrail(unittest.TestCase):
         with self.assertRaises(g.InspectionError):
             asyncio.run(guard._inspect({}))
         self.assertEqual(calls, [self.MAIN])
+
+    def test_the_key_goes_only_in_the_authorization_header(self):
+        # KEY-HEADER-1 (0.5.2): Radware counts a body ApiKey as its old API (2026-12).
+        guard = self.make(api_key="sk-rdwr-header-1", max_retries=0)
+        self.fake_answers(guard, [(200, {"IsBlocked": False, "EventId": ""})])
+        asyncio.run(guard._enforce("prompt", {"UserPrompt": "p"}, {"litellm_call_id": f"hdr-{os.getpid()}-{id(guard)}"}))
+        self.assertEqual(guard.sent_headers, [{"Authorization": "Bearer sk-rdwr-header-1"}])
+        self.assertNotIn("ApiKey", guard.bodies[0])
+        self.assertNotIn("sk-rdwr-header-1", json.dumps(guard.bodies[0]))
+
+    def test_a_replaced_key_file_reaches_the_header_with_no_restart(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("sk-rdwr-file-1\n")
+        guard = self.make(api_key_file=f.name, max_retries=0)
+        self.fake_answers(guard, [(200, {"IsBlocked": False, "EventId": ""}), (200, {"IsBlocked": False, "EventId": ""})])
+        asyncio.run(guard._inspect({"UserPrompt": "p"}))
+        with open(f.name, "w") as handle:
+            handle.write("sk-rdwr-file-2")
+        asyncio.run(guard._inspect({"UserPrompt": "p"}))
+        os.unlink(f.name)
+        self.assertEqual([h["Authorization"] for h in guard.sent_headers], ["Bearer sk-rdwr-file-1", "Bearer sk-rdwr-file-2"])
+
+    def test_every_attempt_and_the_fallback_get_the_key_in_the_header(self):
+        guard = self.make(api_key="sk-rdwr-header-2", api_base_fallback="https://old.example", max_retries=1)
+        self.fake_answers(guard, [(500, {}), (401, {}), (200, {"IsBlocked": True, "EventId": "E"})])
+        self.assertEqual(asyncio.run(guard._inspect({"UserPrompt": "p"}, "sk-rdwr-header-2"))[:2], (True, "E"))
+        self.assertEqual(guard.sent_headers, [{"Authorization": "Bearer sk-rdwr-header-2"}] * 3)
+        self.assertFalse(any("ApiKey" in body for body in guard.bodies))
 
     def test_host_move_fallback_takes_a_key_the_main_deployment_refuses(self):
         guard = self.make(api_key="k", api_base_fallback="https://old.example")
