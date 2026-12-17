@@ -27,6 +27,8 @@ chat(){ curl -s -m 120 "http://localhost:$PORT/v1/chat/completions" -H "Authoriz
 event_of(){ grep -o 'Event ID[^A-Za-z0-9]*[A-Za-z0-9_.-]*-[0-9]\{9,\}-[a-z0-9]\{6\}' <<<"$1" | grep -o '[A-Za-z0-9_.-]*-[0-9]\{9,\}-[a-z0-9]\{6\}' | head -n 1; }
 started(){ sudo docker inspect -f '{{.State.StartedAt}}' "$(gateway)"; }
 gateway(){ sudo docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | head -n 1; }
+# A line can reach `docker logs` a moment after the reply: look for up to 10 seconds (one miss seen 2026-12-17).
+log_has(){ for _ in $(seq 1 10); do sudo docker logs "$(gateway)" 2>&1 | grep -qF "$1" && return 0; sleep 1; done; return 1; }
 compose(){ (cd "$WORK" && sudo docker compose -p "$PROJECT" "$@"); }
 up_wait(){ for _ in $(seq 1 90); do curl -s -m 3 "http://localhost:$PORT/health/liveliness" | grep -qi alive && return 0; sleep 2; done; return 1; }
 
@@ -132,7 +134,7 @@ sudo sed -i 's/"fail_mode": "close"/"fail_mode": "open"/' radware/settings.json
 compose up -d --force-recreate >/dev/null 2>&1; up_wait
 t0=$SECONDS; reply="$(chat "What is the capital of France?")"; took=$((SECONDS - t0))
 check "fail open: answered after the timeout (${took}s)" 'grep -q Paris <<<"$reply" && [ $took -ge 18 ] && [ $took -le 40 ]'
-check "fail open: a warning line in the gateway log" 'sudo docker logs "$(gateway)" 2>&1 | grep -q "inspection failed (no answer within 20 seconds); fail mode open, allowed"'
+check "fail open: a warning line in the gateway log" 'log_has "inspection failed (no answer within 20 seconds); fail mode open, allowed"'
 sudo rm -f radware/endpoint
 sudo sed -i 's/"fail_mode": "open"/"fail_mode": "close"/' radware/settings.json
 compose up -d --force-recreate >/dev/null 2>&1; up_wait
