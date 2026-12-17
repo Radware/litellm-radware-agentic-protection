@@ -23,7 +23,7 @@ SOURCE = ROOT / "docs" / "customer-guide.md"
 OUTPUT = ROOT / "docs" / "LiteLLM-Radware-Integration-Guide.docx"
 TEMPLATE = Path.home() / ".claude" / "skills" / "radware-technical-writer" / "assets" / "radware-guide-template.docx"
 TITLE = "Radware Agentic AI Protection for LiteLLM"
-VERSION = "0.5.0"
+VERSION = "0.5.2"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 RED = "C8102E"

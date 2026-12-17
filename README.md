@@ -94,6 +94,19 @@ the pods get the new key within about two minutes). It proves the new key with a
 with the name of the agent that owns the new key: that is how you know it is in force. Then retire the old key in the
 portal.
 
+## Upgrade
+
+Download the new `install.sh` and `SHA256SUMS` as in the quick start, check the installer alone, and run it:
+
+```bash
+grep ' install.sh$' SHA256SUMS | sha256sum -c
+sudo bash install.sh
+```
+
+It keeps the key, the fail mode and the endpoint, tries the new version on a temporary copy of the gateway, asks
+before it applies it, and restarts the gateway once. For a hand-made installation, see section 9 of the customer
+guide.
+
 ## Supported
 
 | | |
