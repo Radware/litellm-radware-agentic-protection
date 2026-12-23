@@ -11,6 +11,10 @@ applications:
   policy blocks, such as a file with a password that an agent read, is withheld: the model gets a short notice in its
   place, in that request and every later one, and the conversation goes on.
 
+Coding agents such as **Claude Code**, Codex and opencode work through the gateway with nothing to install on the
+developers' machines. The module tells what the developer typed from what the coding agent added to the conversation, such
+as the project's `CLAUDE.md`.
+
 A blocked request gets a normal reply that carries the block notice and a Radware **Event ID**, so the user sees why
 and the event can be found in the Radware portal, with the user's name and the session.
 
@@ -66,7 +70,7 @@ sudo bash radware-precheck.sh
 | A Radware agent and its API key | Radware portal (console.radwarecloud.com) - Agentic AI Protection - add a **Homegrown** agent with **Out-of-Path Enforcement**. The key is shown once: keep it safe. |
 | Guardrails switched on for that agent | AI Guardrails: at least Prompt Injection and PII in **Block and Report**. Behavioral Protection in Block and Report for tool calls. |
 | Root on the gateway machine | `sudo`. For Kubernetes: a machine where `kubectl` reaches the cluster, with rights to change the gateway's Deployment. |
-| Outbound HTTPS from the gateway | To `api-agentic-eu.radwarecloud.com` on port 443, directly or through your proxy. |
+| Outbound HTTPS from the gateway | To `api-agentic-eu.radwarecloud.com` on port 443, directly or through your proxy. For a Radware account in the US region: `api-agentic-us.radwarecloud.com`, set with `--endpoint`. |
 
 ## Commands
 

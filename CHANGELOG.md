@@ -1,5 +1,73 @@
 # Changelog
 
+## [0.5.3] - 2026-12-23
+
+For gateways that serve **Claude Code** or another coding agent. The module now tells what the user typed from what the
+coding agent added to the conversation. Up to 0.5.2 it read both as the user's prompt, and Radware stopped harmless work.
+
+**To upgrade** an installation made with the installer, download the new `install.sh` and run it again (customer
+guide, section 6, "Upgrade the protection"). It keeps the key, the fail mode and the endpoint. A hand-made
+installation: replace `radware_agentic_guardrail.py`, then recreate the gateway (section 9).
+
+### Fixed
+- **Claude Code works behind the gateway.** It writes text of its own into the user's messages: the project's
+  `CLAUDE.md`, reminders, the text of commands and skills. What the user typed is now the prompt, checked on its own and
+  shown in the portal as typed. What Claude Code added is checked once per session, apart from the prompt. A paragraph
+  that Radware blocks is withheld from the model, as a blocked tool result is since 0.5.1, and the work goes on.
+- **The first prompt of a chat gets its prompt check** when the request ends with a system message, as it does with
+  Claude Code and newer models. Before, such a request counted as a step of an agent.
+- **A stopped prompt no longer stops the prompts after it.** Claude Code puts a prompt that got no answer and the next
+  one into the same message. They are now read as two prompts.
+- **Earlier user messages are checked as they were typed**, with no label in front of them, so they get the verdict they
+  would get as a prompt.
+- **Fewer texts are withheld when Radware blocks several together** and none of them alone. Before, all of them went. Now
+  Radware is asked again, and only the text goes that completes what it blocks, such as the second half of an attack that
+  was cut in two. What stays was allowed as a whole.
+- **Pictures that a tool returns are no longer sent as text** (Responses API, for example Codex). One picture of 900 x 600
+  points cost 74 checks and kept the user waiting for 49 seconds.
+- **More kinds of tool calls are checked:** the built-in shell, patch and computer tools of the Responses API, a request to
+  approve a call to an MCP server, tools that take free text (type `custom`), the older `function_call` of the chat API,
+  and a call that comes without a name.
+  LiteLLM does not hand all of these to guardrails, and which ones changes with the version. So the module now reads
+  every answer itself, streamed or not, also one that is fetched later.
+- **What the model provider's own tools returned is checked** when it comes back with the next request: web search and web
+  pages, the code interpreter, file search and MCP servers that the provider calls. So are documents and search results
+  that an application adds to a request. Before, they went to the model unchecked.
+- **Tool results of clients that keep the conversation at the model provider** (`previous_response_id`) are checked on
+  LiteLLM below 1.110 too. LiteLLM does not hand such a request to guardrails there.
+- **Text in less usual places is checked as well:** a plain string in a list of parts, a single part in place of a list,
+  a tool result that is an object, a message whose role the API does not know, a request that holds more than one
+  conversation, and text in LiteLLM's own request fields, such as prompt variables.
+- **How a call is checked depends on LiteLLM's own note of what it is for,** and no longer on the address or the fields of
+  the request.
+- **Text typed in a realtime session is checked** on LiteLLM 1.83 and later, and a text on LiteLLM's own page to try a
+  guardrail gets Radware's verdict. LiteLLM hands both over without a request around them, and the module passed over them.
+- **LiteLLM's option `scan_raw_request` has no effect on this guardrail** (LiteLLM 1.104 and later). With it, LiteLLM would send
+  on to the model what the module withholds. The gateway's log says when the option is set.
+- **When Radware stops answering while the module looks for the part of a text to withhold**, all that is still in question
+  is withheld from that request, in either fail mode, and Radware is asked again with the next one.
+- **Two requests that bring the same new text at the same moment** both wait until it is known what to withhold.
+
+### Added
+- **Claude Code's sessions and users in the portal.** Each Claude Code session is one session, and each sub-agent a
+  conversation of its own. The user is the LiteLLM user that owns the key, else the key's alias. With neither, the name
+  is `claude-code-` and eight characters that stay the same for one installation of Claude Code, in place of a long id
+  that was different in every chat.
+- The customer guide has a part on coding agents (section 13).
+
+### Changed
+- Text that Codex adds, such as `AGENTS.md`, is read the same way.
+- **`/queue/chat/completions` is closed.** It is a second address of the chat API, on which LiteLLM runs no guardrail. Use
+  `/v1/chat/completions`.
+- On the routes that LiteLLM passes on as they are, such as `/anthropic/...`, the portal shows the owner of the LiteLLM key
+  as the user, whatever the request says.
+- `check` and `status` name more routes where LiteLLM runs no guardrail, such as `/v1/rag/query`.
+- **A stopped streamed answer looks the same on every LiteLLM version.** On the chat API it ends with `finish_reason: stop`.
+  On LiteLLM 1.106 and later it was `content_filter`, and opencode showed an error of its own below the notice. The answer
+  also tells how many tokens the model used. On versions below 1.106 it said none.
+- A client that repeats a stopped request, as Claude Code does, gets the same answer with no further check, so the
+  portal shows one event and not one for each repeat.
+
 ## [0.5.2] - 2026-12-17
 
 Includes 0.5.1, which was not released on its own (its entry is below in CHANGELOG.md): content that Radware blocks

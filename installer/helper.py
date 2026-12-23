@@ -1099,12 +1099,15 @@ def cmd_decisions(args):
 
 
 ACCESS_LINE = re.compile(r'"(POST) (\S+) HTTP/[\d.]+" (\d+)|"WebSocket (\S+)" (\S+)')
-ROUTE_INSPECTED = re.compile(r"^(/v1)?/(chat/completions|completions|responses|messages)$"
+ROUTE_INSPECTED = re.compile(r"^(/v1)?/(chat/completions|completions|responses|messages)$|^/cursor/chat/completions$"
                              r"|^(/openai)?/deployments/[^/]+/(chat/)?completions$|^/engines/[^/]+/(chat/)?completions$"
                              r"|^(/v1beta)?/models/.+:(generateContent|streamGenerateContent)$")
 ROUTE_NO_CONVERSATION = re.compile(r"(^|/)(embeddings|moderations|rerank|count_tokens|token_counter)$|:countTokens$")
-ROUTE_PASS_THROUGH = re.compile(r"^/(anthropic|gemini|azure|azure_ai|azure_speech|openai|bedrock|cohere|mistral|vllm|openrouter|xai)(/|$)")
-ROUTE_UNCOVERED = re.compile(r"^(/v1)?/(realtime|threads|assistants|audio|images|batches|videos|ocr|mcp|a2a|vector_stores)(/|$)")
+ROUTE_PASS_THROUGH = re.compile(r"^/(anthropic|gemini|azure|azure_ai|azure_speech|openai|openai_passthrough|backend-api/codex|bedrock|cohere|mistral|vllm"
+                                r"|openrouter|xai|nvidia_nim|watsonx|gigachat|cursor)(/|$)")
+ROUTE_UNCOVERED = re.compile(r"^(/v1)?/(realtime|live|threads|assistants|audio|images|batches|videos|ocr|mcp|a2a|vector_stores|rag|queue"
+                             r"|deepgram|assemblyai|eu\.assemblyai|fal_ai)(/|$)")
+ROUTE_UNCOVERED_BY_NAME = re.compile(r"^(?:/[^/]+)+/(mcp|batches)/?$")  # /<server>/mcp, /<provider>/v1/batches
 WEBSOCKET_ROUTE = re.compile(r"(/[a-z0-9_]+){0,3}/(responses|realtime)")
 REQUEST_LINE = re.compile(r'"[A-Z]+ \S+ HTTP/[\d.]+" \d+')
 
@@ -1127,19 +1130,22 @@ def route_kind(path, version=(), google_hooks=True):
         return masked, "inspected"
     if path.startswith(("/vertex_ai", "/vertex-ai")):  # needs a working Google credential before any hook runs: not measured
         return "/vertex_ai/*", "uncovered"
-    if path.startswith("/v1beta/interactions"):
-        return "/v1beta/interactions", "prompt_only"
+    if path.startswith(("/v1beta/interactions", "/interactions")):
+        return "/v1beta/interactions" if path.startswith("/v1beta") else "/interactions", "prompt_only"
     # LiteLLM serves /openai/v1/responses itself from 1.80.9, with the same handler as /v1/responses. Measured 2026-11-05:
     # prompt and tool checks on 1.80.9, 1.98.0, 1.104.0 and 1.106.6, but a non-streamed tool call reached the caller on 1.83.9
     # and 1.90.1, so it counts as checked from 1.98. A customer's report (1.104.0) counted it as pass-through before this.
     if path == "/openai/v1/responses" and version and version >= (1, 98):
         return path, "inspected"
-    match = ROUTE_PASS_THROUGH.match(path)
-    if match:
-        return f"/{match.group(1)}/*", "prompt_only"
     match = ROUTE_UNCOVERED.match(path)
     if match:
         return f"{match.group(1) or ''}/{match.group(2)}/*", "uncovered"
+    match = ROUTE_UNCOVERED_BY_NAME.match(path)
+    if match:
+        return f"/*/{match.group(1)}", "uncovered"
+    match = ROUTE_PASS_THROUGH.match(path)
+    if match:
+        return f"/{match.group(1)}/*", "prompt_only"
     return None
 
 

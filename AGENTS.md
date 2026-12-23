@@ -23,8 +23,9 @@ every block is found in the Radware portal.**
 
 ## Rules
 
-- **Never print or commit a key.** Radware keys (`sk-rdwr-...`) are read from files. A Radware request body carries
-  the key, so never log one, and never read an HTTP error body (it can echo the request).
+- **Never print or commit a key.** Radware keys (`sk-rdwr-...`) are read from files and travel only in the
+  `Authorization` header, so never log the headers of a request, and never read an HTTP error body (it can echo the
+  request).
 - **Normal hyphens only, never long dashes**, in code, docs and generated documents. `check-repo.py` enforces it.
 - **No customer, lab or person names** in this public repository. `check-repo.py` enforces the known ones.
 - **Every documented command is executed before it ships**, on the OS it is written for, as a non-root user with
@@ -52,7 +53,11 @@ every block is found in the Radware portal.**
 - After changing mounts or the config, `docker compose up -d`, not `restart`.
 - An import error in a guardrail module makes LiteLLM exit at startup, so the installer proves the change on a
   temporary copy of the gateway first.
-- LiteLLM's Responses WebSocket mode runs no guardrails: the module removes that route.
+- LiteLLM runs no guardrails in its Responses WebSocket mode and on `/queue/chat/completions`: the module removes those
+  routes.
+- LiteLLM hands a guardrail only some of the tool calls in an answer, and which ones changes with the version. The module
+  reads every answer itself (`OtherRoutes`).
+- What a call is for comes from LiteLLM's own note (`call_type`), never from the address or the body of the request.
 - A caller can send `disable_global_guardrails`: the module ignores it.
 - Radware out-of-path allowed an identical prompt repeated in one ConversationID (2026-11), so every prompt check gets
   its own conversation.

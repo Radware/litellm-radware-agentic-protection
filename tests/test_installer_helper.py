@@ -426,6 +426,16 @@ class ErrorsAndText(unittest.TestCase):
         self.assertEqual(kind("/openai/v1/chat/completions"), ("/openai/*", "prompt_only"))
         self.assertEqual(kind("/v1beta/interactions"), ("/v1beta/interactions", "prompt_only"))
         self.assertEqual(kind("/v1/threads/t1/messages"), ("/v1/threads/*", "uncovered"))
+        self.assertEqual(kind("/interactions"), ("/interactions", "prompt_only"))
+        self.assertEqual(kind("/openai_passthrough/v1/responses"), ("/openai_passthrough/*", "prompt_only"))
+        self.assertEqual(kind("/backend-api/codex/responses"), ("/backend-api/codex/*", "prompt_only"))
+        self.assertEqual(kind("/cursor/chat/completions"), ("/cursor/chat/completions", "inspected"))
+        self.assertEqual(kind("/cursor/v0/agents"), ("/cursor/*", "prompt_only"))
+        self.assertEqual(kind("/my-server/mcp"), ("/*/mcp", "uncovered"))
+        self.assertEqual(kind("/toolset/one/mcp"), ("/*/mcp", "uncovered"))
+        self.assertEqual(kind("/azure/v1/batches"), ("/*/batches", "uncovered"))
+        self.assertEqual(kind("/v1/rag/query"), ("/v1/rag/*", "uncovered"))
+        self.assertEqual(kind("/queue/chat/completions"), ("/queue/*", "uncovered"))
         for quiet in ("/v1/embeddings", "/embeddings", "/openai/deployments/x/embeddings", "/v1/messages/count_tokens",
                       "/v1beta/models/g:countTokens", "/key/generate", "/health/liveliness", "/v1/models"):
             self.assertIsNone(kind(quiet), quiet)
