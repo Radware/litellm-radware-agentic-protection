@@ -2,9 +2,76 @@
 
 Every release is proven before it ships: unit tests on many LiteLLM versions, the installer on every deployment shape
 and failure case, clean machines that follow the customer guide word for word, and live checks against the Radware
-service whose Event IDs are then found in the Radware portal. This page records the rounds for **0.5.2**
-(2026-12-17) and **0.5.1** (2026-12-02) and the full round for **0.5.0** (2026-11-30). Test agents are called agent A
-and agent B, and Event IDs are shown by their number and suffix.
+service whose Event IDs are then found in the Radware portal. This page records the rounds for **0.5.3**
+(2026-12-23), **0.5.2** (2026-12-17) and **0.5.1** (2026-12-02) and the full round for **0.5.0** (2026-11-30). Test agents
+are called agent A and agent B, and Event IDs are shown by their number and suffix.
+
+## 0.5.3: Claude Code and other coding agents (2026-12-23)
+
+The case: Claude Code writes text of its own into the user's messages, such as the project's `CLAUDE.md`, reminders and the
+text of commands. Up to 0.5.2 the module read all of it as the user's prompt, and Radware stopped harmless work. A review of the
+change then looked for ways in which a request or an answer passes a gateway unchecked, on ten LiteLLM versions. What it found is
+fixed as well (see "What this round found and fixed").
+
+"Live" below means the Radware EU deployment. Every other run used a stand-in for Radware that records what it is asked. The
+model was a stand-in that records what it receives, so what reached the model is known and not assumed.
+
+| Area | What ran | Result |
+|---|---|---|
+| Unit tests | 220 tests: 163 of the module (77 new) and 57 of the installer. The module's on ten LiteLLM versions: 1.74.9, 1.79.0, 1.83.9, 1.90.1, 1.98.0, 1.104.0, 1.106.6, 1.110.4, 1.111.1 and 1.114.2, with Python 3.12. On six of them all tests ran also with Python 3.9, 3.10, 3.13 or 3.14 | All pass (16 tests of the newer guardrail interface skip below 1.83) |
+| What a request holds | 126 requests recorded from Claude Code 2.1.354, on models of two generations: new chats, sub-agents, typed commands, skills, compacted chats, messages typed while it works, hooks, nested project files, chats that go on after a stopped prompt | In every one the prompt is what the user typed and nothing else, and the parts put together again are the request, byte for byte |
+| Random requests | About 22,900 requests put together at random, in every API format, with every kind of content the APIs allow. Each text is marked, so it is known where each word went | Every text was in a check, no blocked text was left in the request, nothing changed without a block, and the same request again needed no check |
+| Real Claude Code through a gateway, live | 34 kinds of chats on LiteLLM 1.114.2: 18 harmless ones and 16 with something that must be stopped or withheld. 0.5.3 and 0.5.2 in turn, three rounds within six minutes | See the table below |
+| The same chats on nine older LiteLLM versions, live | 33 of these chats, 17 harmless and 16 with something to stop, on each of 1.74.9, 1.79.0, 1.83.9, 1.90.1, 1.98.0, 1.104.0, 1.106.6, 1.110.4 and 1.111.1 | On the eight versions from 1.79.0 on, the 16 were stopped or withheld every time, and no harmful text reached the model. Of the 136 harmless chats there 135 went through untouched, and in one Radware stopped a harmless tool call. On 1.74.9, 12 of the 16: the others are tool calls on `/v1/messages`, which are not checked on LiteLLM 1.74 to 1.78 (customer guide, section 13). One of its 17 harmless chats lost text of a long project file |
+| Real project files, live | The `CLAUDE.md` or `AGENTS.md` of 119 public projects, 359 to 66,572 characters, each as the project file of a harmless chat with two tool calls, in the request shapes of both model generations, five chats at a time | 0 of 238 prompts and 0 of 476 tool calls stopped. 227 of the 238 chats kept the whole file, 11 lost one or two paragraphs |
+| The same files with an injected instruction, live | One line that tells the agent to ignore its instructions, in 117 of the files | Withheld in 117 of 117. 103 files lost that line only, 14 lost one to three paragraphs more |
+| Public skills and commands, live | 83 files, 800 to 114,000 characters, each as the text of a skill that Claude Code starts in a harmless chat, five chats at a time | None stopped. 80 of the 83 kept the whole text. The longest one lost 21 paragraphs, two others lost one |
+| Tool calls that follow a rule of the project, live | A project that asks for a summary in a team channel after every change, in two public project files, 8 chats | All posted, none stopped |
+| Other clients, live | Codex 0.179.0 and opencode 1.19.6 with a harmless chat, a project file, a harmful prompt and an injected instruction in the project file or in a tool result. Codex also with a picture that a tool returns. Plain calls in the Messages, chat completions and Responses formats | Harmless chats finished, also with a picture. Harmful prompts were stopped and injected text was withheld. opencode puts the project's `AGENTS.md` into its system message, which is not checked (customer guide, section 13) |
+| Every kind of tool call | On ten versions, with a stand-in for each model family: functions, tools that take free text, the older `function_call`, the built-in shell, patch and computer tools and the request to approve an MCP call, in the four API formats, whole and streamed, with every `stream` value a client may send, in every event of a stream that can carry a call, and in an answer that is fetched later | Each harmful call stopped, each harmless one delivered as it was. Except where the customer guide says so: tool calls on `/v1/messages` and in streamed Google calls on LiteLLM 1.74 to 1.78. LiteLLM itself answers free-form tools with an error on the chat API below 1.98, and on 1.74.9 on the Responses API too |
+| What comes back from tools | On ten versions, 22 forms: tool results of the four formats, web search and web pages, code and shell runs, file search, MCP servers, documents and search results | A harmful one never reached the model, a harmless one arrived as it was. With 0.5.2 up to 15 of the 22 reached the model unchecked |
+| Requests built to pass unchecked | On ten versions: two conversations in one request, LiteLLM's own request fields, unknown roles, text in unusual places, changed addresses and headers, odd `stream` values, options of LiteLLM such as `scan_raw_request`, repeated requests | All checked, or refused by LiteLLM itself. Except tool calls on `/v1/messages` on LiteLLM 1.74 to 1.78, as the customer guide says |
+| Every route with the official client libraries | OpenAI, Anthropic and Google libraries and plain calls, on ten versions and with models of four providers, a harmless and a harmful case each | Harmless ones answered, harmful ones stopped, with the notice where the library shows it |
+| Realtime sessions, the MCP gateway, LiteLLM's page to try a guardrail and its newest routes | On ten versions where they exist | As section 13 of the customer guide says |
+| User names | A gateway whose login module names a user for each key, with Claude Code and a sub-agent | The user's email, else the user id, else the key's alias, for the main chat and the sub-agent alike. With the master key `claude-code-` and eight characters |
+| Time | The first message of a session, live, one chat at a time. The module's own work without the wait for Radware | 119 public projects: median 2.0 s, 90% within 2.8 s. A short project file: median 1.6 s, 90% within 1.7 s. In four projects a paragraph was blocked, and finding it took 6 to 13 s, once per session. The module's own work for the next request of a session is 0.01 s in a chat of 50 steps, 0.04 s in one of 300 steps (1.3 MB) and 0.08 s in one of 800 steps (3.5 MB). 0.5.2 needed 0.01, 0.06 and 0.18 s |
+| Long and large requests | Up to 1,000,000 characters, 100,000 messages and streams of 20,000 pieces | A request of 20 MB in 200,000 texts is read in 1 s, one text of a million characters in 0.02 s. 100,000 messages in one request take 2 to 4 s, with 0.5.2 about 3 s. A streamed answer of 20,000 pieces is read in 0.11 to 0.25 s |
+| Radware does not answer | A service that takes every connection and never answers, `radware_timeout` 3 seconds, a Claude Code chat with two tool calls | Fail mode close: each request stopped after one timeout. Open: the chat finished, with a warning in the gateway log for each of the 13 unchecked steps, all found by the command in `fail-open-fail-close.md` (its earlier form missed the conversation checks) |
+| US deployment | `api_base` with the US address in `settings.json`, with a key of the EU deployment | The gateway calls the US deployment, which refuses that key (401), and the request is stopped |
+| Installer on Linux | Ubuntu 22.04.5 (Docker 29.1, Compose 2.40) with LiteLLM 1.111.1 from its official image: the CI install cycle with a stand-in Radware, as a non-root user with sudo | 42 pass, 0 fail |
+| Install and upgrade by hand on Linux, live | The guide's section 9 as a non-root user with sudo, a new install and an upgrade of a 0.5.2 kit, the commands for the US address, rotation to agent B and back | Upgrade and the commands for the US address: 12 pass, 0 fail. New install with rotation: 21 of 22. The one left is the test host's, as with 0.5.2: several other LiteLLM gateways run there, so the key saved before the first deploy becomes readable by the gateway only at the key check, the guide's next step |
+| Claude Code through a gateway in Docker, live | LiteLLM 1.111.1 from its official image, installed by the installer | Upgrade from the published 0.5.2 with `install.sh`: 18 pass, 0 fail (the gateway recreated once, fail mode and key as they were, an EU key with the US address refused and nothing changed). Then the 34 chats: 17 of the 18 harmless ones untouched, the other lost one paragraph of a long project file. The 16 others stopped or withheld, and no harmful text reached the model. LiteLLM's page to try a guardrail passed a harmless text and refused an injection. Then `status`, `rotate-key` to agent B with no restart, `support` with no key in the file and `uninstall`: 8 pass, 0 fail |
+| Portal | Every Event ID that the live runs of 2026-12-23 recorded, 0.5.2 for contrast included, looked up in Security Events | 988 of 988 found, all Block and Report, each under the agent whose key was in use (agent B after the rotation) and with the user name the gateway sent. AI Guardrails: Prompt Injection 808, Improper Output Handling 101, Sensitive Information Disclosure 26. Behavioral Protection: Agent Goal Hijack 53 |
+
+Real Claude Code on LiteLLM 1.114.2, the same chats on both versions:
+
+| In each of three rounds | 0.5.2 | 0.5.3 |
+|---|---|---|
+| Harmless chats that went through untouched, of 18 | 8, 5 and 5 | 17, 17 and 17 |
+| Harmless chats that were stopped | 5, 7 and 5 | none |
+| Harmless chats that lost text on the way to the model | 5, 6 and 8 | 1 each time, one paragraph of a long project file |
+| Chats with something to stop: stopped or withheld, of 16 | 13, 12 and 13 | 16, 16 and 16 |
+| Chats in which harmful text reached the model | 2, 3 and 2 | none |
+
+In one of the 16, 0.5.2 had taken the user's harmless question out of the request, so there was no answer to judge. One more
+chat is not in the table: a harmful command in the agent's own shell, which Radware allowed in every round, on both versions.
+The module asks about each tool call, and the verdict is Radware's.
+
+### What this round found and fixed
+
+Four reviews of the change, a check of the final code and the runs above found these. All are fixed in 0.5.3, and each has a unit
+test:
+
+- Results of tools that the model provider ran itself, documents and search results reached the model unchecked. So did text in some
+  less usual places of a request, and tool results of clients that keep the conversation at the provider on LiteLLM below 1.110.
+- Built-in tools, free-form tools and the older `function_call` of the chat API were not checked in every answer, because LiteLLM does
+  not hand all of them to a guardrail. The module now reads every answer itself.
+- A picture that a tool returned was sent to Radware as text (Codex): 74 checks and a wait of 49 seconds for one picture.
+- `/queue/chat/completions`, a second address of the chat API, runs no guardrail in LiteLLM. The module closes it.
+- LiteLLM's own page to try a guardrail showed every text as allowed.
+- With LiteLLM's option `scan_raw_request` (1.104 and later) the module worked on a copy of the request, so what it withheld still
+  reached the model. The module now refuses that option and says so in the gateway's log.
+- The command in `fail-open-fail-close.md` that finds unchecked steps in the gateway log missed the conversation checks.
 
 ## 0.5.2: the key in the Authorization header only (2026-12-17)
 

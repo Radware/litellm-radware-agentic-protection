@@ -28,13 +28,21 @@ gateway starts.
 Quick failures (a refused connection, HTTP 429 or 5xx) are retried twice, with a short pause. A timeout is not
 retried: the request has already waited `radware_timeout`, and the fail mode decides either way.
 
+**A text that Radware has blocked never goes through because of an outage.** When Radware blocks several texts together, such
+as new tool results, the module asks again to find the one to withhold. If Radware stops answering in the middle of that
+search, all that is still in question is withheld from this request, in either fail mode. The next request asks again.
+
 ## What the user waits for during an outage
 
 Each check waits at most `radware_timeout`. The checks of one request run one after another: the prompt first, then
 each tool call of the model's answer. So when Radware does not answer at all, a request with a new prompt waits about
-20 seconds, and one whose answer asks for a tool call about 40 seconds, before the fail mode decides. Streamed
-replies are held until they are checked, so the first streamed word comes after the same wait. When Radware refuses
-the connection outright, the checks fail at once.
+20 seconds, and one whose answer asks for a tool call about 40 seconds, before the fail mode decides. The next step of an
+agent, which brings the tool's result, waits the same way (`history` in the log). Streamed replies are held until they
+are checked, so the first streamed word comes after the same wait. When Radware refuses the connection outright, the
+checks fail at once.
+
+Claude Code sends a failed request up to three more times, so with fail mode close its user waits up to four times as
+long before the message appears.
 
 ## Seeing it happen
 
@@ -48,7 +56,7 @@ Every 10 minutes the gateway log also gets one summary line per stage, with the 
 failures. To find both:
 
 ```bash
-docker logs <gateway container> 2>&1 | grep -E "Radware (prompt|tool) inspection failed|Radware guardrail stats"
+docker logs <gateway container> 2>&1 | grep -E "Radware (prompt|tool|history) inspection failed|Radware guardrail stats"
 ```
 
 A check that Radware never answered does not appear in the Radware portal, so the gateway log is where an outage

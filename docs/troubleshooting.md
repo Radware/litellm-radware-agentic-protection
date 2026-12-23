@@ -59,7 +59,8 @@ Allowed requests and Report Only events have no Event ID in the reply. They are 
 
 `status` shows which user names the portal received and where each came from. The module takes the first of:
 
-1. the OpenAI `user` field of the request, or `metadata.user_id` in the Anthropic format;
+1. the OpenAI `user` field of the request, or `metadata.user_id` in the Anthropic format (not the ids Claude Code
+   sends there, which name nobody);
 2. the LiteLLM user that owns the key: email, then user id;
 3. the key alias.
 
@@ -68,6 +69,7 @@ Allowed requests and Report Only events have no Event ID in the reply. They are 
 | `litellm-gateway` | Nothing above is set: one shared key, and the application sends no `user` | Have the application send the signed-in user in `user`, or give each user a LiteLLM key |
 | An internal user id | A custom authentication module returns an id but no email | Fill `user_email` on the key object it returns |
 | The key alias | Keys have aliases but no user | Assign keys to users in LiteLLM |
+| `claude-code-` and eight characters | Claude Code uses the master key, or a key with no user and no alias. The characters stay the same for one installation of Claude Code | Give each developer a LiteLLM key that belongs to their user |
 
 ## 5. Requests are slow
 
@@ -91,9 +93,9 @@ not be asked, and the fail mode is close. The reason is in the brackets:
 
 | Reason | Fix |
 |---|---|
-| `could not reach Radware (ConnectError ...)` | Outbound HTTPS from the gateway to `api-agentic-eu.radwarecloud.com` on port 443; a proxy with `--proxy URL` |
+| `could not reach Radware (ConnectError ...)` | Outbound HTTPS from the gateway to `api-agentic-eu.radwarecloud.com` on port 443 (`api-agentic-us.radwarecloud.com` for an account in the US region). A proxy with `--proxy URL` |
 | `no answer within 20 seconds` | Radware did not answer in time. Check the network path, then contact Radware with the time of the failure |
-| `Radware returned HTTP 401` | The key is not valid there. Rotate it: `sudo bash /opt/radware-litellm/install.sh rotate-key` |
+| `Radware returned HTTP 401` | The key is not valid there. Rotate it: `sudo bash /opt/radware-litellm/install.sh rotate-key`. A key works only in the region of its account, see `--endpoint` in section 11 of the customer guide |
 | `no Radware API key configured` | The key file is missing. Run the installer again |
 
 In fail mode open the same cases let the request through and write a warning line to the gateway log. See

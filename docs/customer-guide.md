@@ -1,6 +1,6 @@
 # Radware Agentic AI Protection for LiteLLM
 
-**Integration Guide - version 0.5.2**
+**Integration Guide - version 0.5.3**
 
 Audience: LiteLLM and platform administrators, security operations
 
@@ -32,8 +32,8 @@ Installation is one command, `install.sh`. It finds the gateway, checks everythi
 temporary copy of the gateway, installs, and proves the protection works. Your LiteLLM configuration file is
 never edited, and `uninstall` puts everything back as it was.
 
-**Supported:** LiteLLM 1.74 to 1.111; the gateway in Docker, Docker Compose, Podman, Kubernetes (including the
-official Helm chart and k3s), a systemd service, or a process started by hand; Ubuntu 22.04 and 24.04 and Red
+**Supported:** LiteLLM 1.74 to 1.111. The gateway runs in Docker, Docker Compose, Podman, Kubernetes (including the
+official Helm chart and k3s), a systemd service, or a process started by hand, on Ubuntu 22.04 and 24.04 and Red
 Hat Enterprise Linux 9, with SELinux enforcing.
 
 ## 2. Before you start
@@ -44,7 +44,7 @@ Hat Enterprise Linux 9, with SELinux enforcing.
 | Guardrails switched on for that agent | At least Prompt Injection and PII in **Block and Report**. The installer proves the protection with a test prompt, and stops if the policy does not block it. |
 | `install.sh` | The latest release on GitHub, as below. |
 | Root on the gateway machine | `sudo`. If the gateway runs in Kubernetes: a machine where `kubectl` reaches the cluster, with the rights to change the gateway's Deployment. |
-| Outbound HTTPS from the gateway | To `api-agentic-eu.radwarecloud.com` on port 443, directly or through your proxy. |
+| Outbound HTTPS from the gateway | To `api-agentic-eu.radwarecloud.com` on port 443, directly or through your proxy. For a Radware account in the US region: `api-agentic-us.radwarecloud.com`. |
 
 ### Create the agent in the Radware portal
 
@@ -120,10 +120,10 @@ and for your confirmation before it changes anything. It then:
 7. Applies the change, restarts the gateway once, and proves the protection again on the real gateway.
 
 ```text
-Radware Agentic AI Protection for LiteLLM - installer 0.5.2
+Radware Agentic AI Protection for LiteLLM - installer 0.5.3
 
 [1/7] Checking this machine
-  OK    Ubuntu 24.04.5 LTS, installer 0.5.2
+  OK    Ubuntu 24.04.5 LTS, installer 0.5.3
 
 [2/7] Finding the LiteLLM gateway
   OK    litellm-litellm-1 (Docker Compose project litellm, service litellm), LiteLLM 1.111.1
@@ -354,10 +354,10 @@ sudo bash install.sh --persist-in config/docker-compose.local.yml
 
 The installer then:
 
-- adds two volume lines to that file, for the module and the key;
+- adds two volume lines to that file, for the module and the key,
 - adds the `guardrails` block that loads the module to the LiteLLM configuration file on this machine that the
-  gateway reads;
-- marks every line it adds with `radware-litellm-installer`, and keeps copies of both files;
+  gateway reads,
+- marks every line it adds with `radware-litellm-installer`, and keeps copies of both files,
 - recreates the service from your own files, as your deploys do, and proves the protection.
 
 Your next deploys keep the protection, with nothing to add to your deploy command. `uninstall` takes the marked
@@ -371,7 +371,7 @@ says so (E253) and changes nothing.
 
 The module names the user from the request, in this order:
 
-1. The OpenAI `user` field of the request, or `metadata.user_id` in the Anthropic format.
+1. The OpenAI `user` field of the request, or `metadata.user_id` in the Anthropic format. What Claude Code sends there is not a name, so it is passed over (section 13).
 2. The LiteLLM user that owns the key, by email and then by user id. With one LiteLLM key per user this is automatic, in every API format.
 3. The key alias.
 
@@ -382,7 +382,7 @@ A session groups the tool checks of one conversation into one entry in the porta
 Radware's Behavioral Protection judges each tool call together with the earlier steps of the same session, which
 is how it recognizes an attack that unfolds over several steps. The module takes the session from the header
 `x-radware-agentic-session-id`, `x-opencode-session-id` or `x-session-id`, or from `litellm_session_id` in the
-request. When the application sends none, the module groups the steps of one agent run by itself, from the user,
+request, and Claude Code's own sessions are used as they are. When the application sends none, the module groups the steps of one agent run by itself, from the user,
 the run's first message and its first tool call, so agents are protected the same way with no change to them.
 Each prompt check is an entry of its own, so a prompt that comes again is always evaluated again.
 
@@ -401,6 +401,9 @@ for f in radware_agentic_guardrail.py settings.json set-key.sh SHA256SUMS; do su
 sha256sum -c SHA256SUMS --ignore-missing
 cd ..
 ```
+
+If your Radware account is in the US region, set `"api_base"` in `radware/settings.json` to
+`https://api-agentic-us.radwarecloud.com` now.
 
 **2. Mount it.** Add two lines to the `volumes` of the LiteLLM service in your Compose file. The module must be in
 the same folder as the configuration file the gateway loads, `/app` in LiteLLM's image:
@@ -472,11 +475,12 @@ of step 3 and the two lines of step 2, run step 5, and delete the `radware` fold
 
 For each check, the module sends Radware's API:
 
-- **Prompt check:** the new user prompt and the conversation before it (user, assistant and tool messages, the newest 30,000 characters; system messages are not sent).
+- **Prompt check:** the new user prompt, as the user typed it, and the conversation before it (user, assistant and tool messages, the newest 30,000 characters). System and developer messages are not sent.
 - **Tool check:** the same, plus the name of the tool the model asked for, its arguments, and that tool's definition.
-- **History check:** a tool result the first time a request carries it, and, after the gateway restarts, the earlier
-  messages of a conversation once. Never the system messages.
+- **History check:** a tool result or a document the first time a request carries it, the text a coding agent adds to the user's messages, once per session (section 13), and, after the gateway restarts, the earlier messages of a conversation once. Never the system or developer messages.
 - **With each:** the user name and session described in section 8, and the model's name.
+
+Radware checks text. Pictures and attached files are passed on to the model and are not sent to Radware.
 
 Your model provider keys, the LiteLLM master key and the model's other settings never leave the gateway.
 
@@ -487,7 +491,7 @@ Your model provider keys, the LiteLLM master key and the model's other settings 
 | `--gateway NAME`, `--namespace NS` | Which gateway, when several are found |
 | `--key-file FILE` | Read the Radware key from a file instead of asking, for automation. Keep the file readable by root only. |
 | `--fail-mode close`, `--fail-mode open` | When Radware cannot answer: stop the request, or let it through with a warning in the gateway log. Asked during the install when not given. |
-| `--endpoint URL` | A Radware endpoint other than `https://api-agentic-eu.radwarecloud.com`, when Radware gives you one |
+| `--endpoint URL` | The Radware endpoint, when it is not `https://api-agentic-eu.radwarecloud.com`. For a Radware account in the US region: `https://api-agentic-us.radwarecloud.com`. A key works only in the region of its account. |
 | `--gateway-key-file FILE` | A LiteLLM key for the checks, if the master key cannot be found |
 | `--proxy URL`, `--ca-file FILE` | For Radware calls, see section 7 |
 | `--on-block message`, `--on-block error` | A block arrives as a normal reply with the notice (the default), or as an HTTP 400 |
@@ -550,7 +554,7 @@ The exit code says what state the gateway is in:
 | E301-E306 | The gateway cannot reach Radware: DNS, connection, TLS or proxy | Allow HTTPS from the gateway to `api-agentic-eu.radwarecloud.com`, or use the options `--proxy` and `--ca-file` |
 | E310-E311 | The file given with `--ca-file` could not be read or placed | Check the path and the file |
 | E400-E401 | No readable key | `--key-file`, or run it in a terminal |
-| E411 | Radware does not accept the key | Copy it again from the portal. A key is shown once, so if it is lost, create a new one. |
+| E411 | Radware does not accept the key | Copy it again from the portal. A key is shown once, so if it is lost, create a new one. A key works only in the region of its account: for the US region add `--endpoint https://api-agentic-us.radwarecloud.com`. |
 | E412 | The key works, but its policy did not block the test | Enable Prompt Injection and PII in the agent's AI Guardrails. `--allow-no-block` installs anyway. |
 | E413-E416 | Radware's service did not answer usefully | Try again in a few minutes, then send the support file |
 | E510-E513 | The temporary copy failed. Your gateway was not touched. | Send the support file |
@@ -585,8 +589,30 @@ in the GitHub repository.
   extra check. After the gateway restarts, the first call of each running session also checks that session's earlier
   tool results once.
 - **Responses API WebSocket mode** is turned off, because LiteLLM applies no guardrails there. Clients fall back to HTTP by themselves.
-- **Embeddings** are not checked: they carry no conversation and no answer.
+- **Calls without a conversation** are not checked: embeddings, moderation, reranking, token counts, and OCR, where the request only names a document. On the routes that LiteLLM passes on as they are (see "API routes" below), every request is read like a prompt.
+- **Realtime sessions** (`/v1/realtime`): what a user types is checked, on LiteLLM 1.83 and later. Speech and the model's tool calls are not, because LiteLLM does not hand them to a guardrail.
+- **Tools that the gateway runs itself** (LiteLLM's MCP gateway, on LiteLLM 1.83 and later): each call is checked before the tool runs. The portal shows it as a prompt that begins with `Tool:`. What the tool returns is checked when an application sends it to a model through the gateway. It is not checked when LiteLLM passes it on to the model by itself (`require_approval: never`).
+- **Routes where LiteLLM runs no guardrail:** `/v1/rag/query`, `/v1/threads`, `/v1/assistants`, and the prompts in a file for `/v1/batches`. `check` and `status` name any traffic on them. `/queue/chat/completions`, a second address of the chat API, is closed for this reason. Use `/v1/chat/completions` there.
 - **Files beside your configuration.** When the configuration's folder is shared from the host, the wrapper and the module are placed in that folder. Exclude `radware-litellm.yaml` and `radware_agentic_guardrail.py` from any tool that syncs that folder. `status` warns if they are gone, and running the installer again puts them back.
+
+### Coding agents such as Claude Code
+
+Claude Code and similar agents can use the gateway like any other application. There is nothing to install on the developers' machines. Claude Code needs two settings there:
+
+| Setting | Value |
+|---|---|
+| `ANTHROPIC_BASE_URL` | The gateway's address, with nothing after it. With `/anthropic` at the end, tool calls are not checked (see "API routes" below). |
+| `ANTHROPIC_AUTH_TOKEN` | The developer's own LiteLLM key |
+
+A coding agent writes text of its own into the user's messages: the project's `CLAUDE.md` or `AGENTS.md`, reminders, the text of commands and skills. The module tells it apart from what the developer typed:
+
+- **What the developer typed is the prompt.** It is checked on its own, and the portal shows it as typed. A command such as `/fix-issue INC-77` is shown as `INC-77 (Run the command /fix-issue)`.
+- **What the agent added is checked once per session,** apart from the prompt. The portal shows it with the User Prompt "Context the client application added to the conversation". If your policy blocks a paragraph of it, the model gets the notice in place of that paragraph, and the work goes on. The search for that paragraph can leave a few events in the portal, one for each text that still held it.
+- **Tool calls** are checked with the conversation, the reports of sub-agents and the output of commands. This needs LiteLLM 1.79 or later. The project's own instructions are not part of that check.
+- **An agent that puts the project's file into its system message,** as opencode does with `AGENTS.md`: that file is not checked, because system messages are not sent to Radware (section 10). The developer's prompts, tool results and tool calls are checked as in every other agent.
+- **What a block looks like.** A stopped prompt is shown as `API Error: 400 Blocked by Radware Agentic AI Protection: this request was stopped. Event ID: ...`. In place of a stopped tool call the agent shows `Blocked by Radware Agentic AI Protection: this tool call was stopped. Event ID: ...`, and the tool does not run. The developer can go on in the same session in both cases.
+- **In the portal,** each Claude Code session is one session, and each sub-agent has a conversation of its own. The user is the LiteLLM user that owns the key, else the key's alias. With neither, as with the master key, the name is `claude-code-` and eight characters that stay the same for one installation of Claude Code.
+- **Time.** The first message of a session waits for the check of the project's instructions as well: about 2 seconds, and up to 3 for a long `CLAUDE.md` (measured on 2026-12-23 with 119 public projects, on the EU deployment). If your policy blocks a paragraph of it, finding that paragraph takes longer: about 10 seconds with a project file, and up to 40 seconds with a skill of more than 100,000 characters, once per session. It takes longer when several sessions start at the same moment.
 
 ### API routes
 
@@ -596,11 +622,16 @@ in the GitHub repository.
 | OpenAI: `/openai/v1/responses`, on LiteLLM 1.98 and later | Checked | Checked |
 | Anthropic: `/v1/messages` | Checked | Checked |
 | Google: `/v1beta/models/...:generateContent` and `:streamGenerateContent` | Checked | Checked |
-| Routes LiteLLM passes on as they are: `/anthropic/...`, `/gemini/...`, `/azure/...`, other `/openai/...` routes, `/v1beta/interactions` | Checked | Use one of the routes above |
+| Routes LiteLLM passes on as they are, such as `/anthropic/...`, `/gemini/...`, `/azure/...`, other `/openai/...` routes, and `/v1beta/interactions` | Checked | Use one of the routes above |
 
 On routes that LiteLLM passes on as they are, the model's answer goes straight to the caller, so Radware checks the
 prompt, and the tool check needs one of the routes above: point the caller at the same model through
 `/v1/chat/completions`, `/v1/messages` or `/v1beta/models/...`. `check` and `status` name any traffic on such routes.
+
+**Which tool calls are checked:** every call that the application is to run: functions, tools that take free text, the
+built-in shell, patch and computer tools of the Responses API, and a request to approve a call to an MCP server. A tool
+that the model provider runs on its own side, such as its web search or its code interpreter, has already run when the
+answer reaches the gateway. What it returned is checked when it comes back with the next request.
 
 | LiteLLM | Covered |
 |---|---|

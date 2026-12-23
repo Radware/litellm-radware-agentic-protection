@@ -23,7 +23,7 @@ SOURCE = ROOT / "docs" / "customer-guide.md"
 OUTPUT = ROOT / "docs" / "LiteLLM-Radware-Integration-Guide.docx"
 TEMPLATE = Path.home() / ".claude" / "skills" / "radware-technical-writer" / "assets" / "radware-guide-template.docx"
 TITLE = "Radware Agentic AI Protection for LiteLLM"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 RED = "C8102E"
@@ -163,6 +163,8 @@ def add_table(doc: Document, rows: list[list[str]]) -> None:
 
 def add_code(doc: Document, lines: list[str], output: bool = False) -> None:
     """One shaded box per block, as in the n8n guide: Courier New 8.4 pt on F1F3F5; a multi-line block stays one box."""
+    # The sentence that introduces a command stays on the command's page.
+    doc.paragraphs[-1].paragraph_format.keep_with_next = True
     paragraph = doc.add_paragraph(style="Normal")
     paragraph.paragraph_format.space_before = Pt(3)
     paragraph.paragraph_format.space_after = Pt(7)
@@ -296,7 +298,7 @@ def main() -> None:
     set_text(body[6], "Advanced Solutions, Application Security Expert")
     doc.core_properties.title = TITLE
     doc.core_properties.content_status = VERSION
-    doc.core_properties.subject = "Radware Agentic AI Protection 0.5.0 for LiteLLM gateways: one-command installation, operation and troubleshooting"
+    doc.core_properties.subject = f"Radware Agentic AI Protection {VERSION} for LiteLLM gateways: one-command installation, operation and troubleshooting"
     doc.core_properties.author = "Radware Ltd."
 
     for paragraph in list(doc.paragraphs[15:]):
