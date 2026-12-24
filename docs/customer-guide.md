@@ -32,7 +32,7 @@ Installation is one command, `install.sh`. It finds the gateway, checks everythi
 temporary copy of the gateway, installs, and proves the protection works. Your LiteLLM configuration file is
 never edited, and `uninstall` puts everything back as it was.
 
-**Supported:** LiteLLM 1.74 to 1.111. The gateway runs in Docker, Docker Compose, Podman, Kubernetes (including the
+**Supported:** LiteLLM 1.74 to 1.115. The gateway runs in Docker, Docker Compose, Podman, Kubernetes (including the
 official Helm chart and k3s), a systemd service, or a process started by hand, on Ubuntu 22.04 and 24.04 and Red
 Hat Enterprise Linux 9, with SELinux enforcing.
 

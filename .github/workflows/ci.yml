@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        litellm: ["1.74.9", "1.83.9", "1.98.0", "1.104.0", "1.110.4", "1.111.1"]
+        litellm: ["1.74.9", "1.83.9", "1.98.0", "1.104.0", "1.110.4", "1.111.1", "1.115.0"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

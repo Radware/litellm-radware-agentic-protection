@@ -115,7 +115,7 @@ guide.
 
 | | |
 |---|---|
-| LiteLLM | 1.74 to 1.111 |
+| LiteLLM | 1.74 to 1.115 |
 | How the gateway runs | Docker Compose, `docker run`, Podman, Kubernetes (including the official Helm chart and k3s), a systemd service, a process started by hand |
 | Operating systems | Ubuntu 22.04 and 24.04, Red Hat Enterprise Linux 9 with SELinux enforcing |
 | API formats | OpenAI chat completions and Responses, Anthropic `/v1/messages`, Google `generateContent` and `streamGenerateContent`, streamed or not |
