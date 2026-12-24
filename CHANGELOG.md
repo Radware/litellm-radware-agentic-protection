@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.3] - 2026-12-23
+## [0.5.3] - 2026-12-24
 
 For gateways that serve **Claude Code** or another coding agent. The module now tells what the user typed from what the
 coding agent added to the conversation. Up to 0.5.2 it read both as the user's prompt, and Radware stopped harmless work.
